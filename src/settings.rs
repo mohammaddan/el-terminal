@@ -193,10 +193,7 @@ pub fn default_theme_id() -> String {
 }
 
 pub fn theme_by_id(theme_id: &str) -> Option<ThemePreset> {
-    theme_catalog()
-        .iter()
-        .find(|t| t.id == theme_id)
-        .cloned()
+    theme_catalog().iter().find(|t| t.id == theme_id).cloned()
 }
 
 pub fn theme_ids() -> Vec<String> {

@@ -209,12 +209,7 @@ pub fn build_ui(app: &Application) {
     install_drag(&top_bar, &state.window);
     install_resize(&overlay, &state.window);
     install_menu(&menu_btn, &state);
-    install_window_controls(
-        &state.window,
-        &minimize_btn,
-        &maximize_btn,
-        &close_win_btn,
-    );
+    install_window_controls(&state.window, &minimize_btn, &maximize_btn, &close_win_btn);
     install_actions(&state);
     install_shortcuts(app, &state);
 
@@ -1456,7 +1451,12 @@ fn reset_last_tab(state: &Rc<AppState>) {
     };
 
     // If already a single pane, just respawn.
-    let pane_count = state.tabs.borrow().first().map(|t| t.panes.len()).unwrap_or(0);
+    let pane_count = state
+        .tabs
+        .borrow()
+        .first()
+        .map(|t| t.panes.len())
+        .unwrap_or(0);
     if pane_count <= 1 {
         terminal_tab::spawn_shell(&keep_terminal, &SpawnOpts::default());
         keep_terminal.grab_focus();

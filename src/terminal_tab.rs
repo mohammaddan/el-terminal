@@ -1,9 +1,17 @@
 use crate::settings::{AppSettings, ThemeStyle};
 use crate::terminal_links;
-use gtk4::gdk::RGBA;
+use gtk4::gdk::prelude::DisplayExt;
+use gtk4::gdk::{ButtonEvent, EventType, RGBA};
 use gtk4::gio;
+use gtk4::glib;
 use gtk4::prelude::*;
+use gtk4::{
+    EventControllerLegacy, EventControllerMotion, EventSequenceState, GestureClick,
+    PropagationPhase,
+};
 use pango::FontDescription;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::env;
 use vte4::prelude::*;
 use vte4::{Format, PtyFlags, Terminal};
@@ -37,6 +45,7 @@ pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> Termina
 
     apply_font(&terminal, settings);
     apply_palette(&terminal, &settings.style);
+    install_copy_handlers(&terminal);
     spawn_shell(&terminal, &spawn);
     terminal
 }
@@ -66,20 +75,44 @@ fn parse_rgba(hex: &str) -> RGBA {
 
 pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cwd = spawn
-        .working_directory
-        .clone()
-        .or_else(|| {
-            env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(|s| s.to_string()))
-        });
+    let cwd = spawn.working_directory.clone().or_else(|| {
+        env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+    });
 
     let argv_owned: Vec<String> = match &spawn.command {
-        Some(cmd) => vec![shell, "-c".into(), cmd.clone()],
-        None => vec![shell],
+        Some(cmd) => vec![shell.clone(), "-c".into(), cmd.clone()],
+        None => vec![shell.clone()],
     };
     let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let weak = terminal.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+        let Some(term) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        while let Ok(text) = rx.try_recv() {
+            if !text.is_empty() {
+                publish_clipboard(&term, &text);
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+    if crate::pty_bridge::spawn(
+        terminal,
+        &shell,
+        cwd.as_deref(),
+        spawn.command.as_deref(),
+        move |text| {
+            let _ = tx.send(text);
+        },
+    )
+    .is_ok()
+    {
+        return;
+    }
 
     // spawn_async already watches the child and emits `child-exited`; do not
     // also call watch_child — that double-reaps and triggers GLib waitid warnings.
@@ -101,8 +134,14 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
 }
 
 pub fn copy_selection(terminal: &Terminal) {
-    if terminal.has_selection() {
-        terminal.copy_clipboard_format(Format::Text);
+    if let Some(text) = current_selection(terminal) {
+        publish_clipboard(terminal, &text);
+        return;
+    }
+    // A live app (an agent redraw, a spinner) clears the highlight as soon as
+    // the mouse is released. The text was snapshotted then; put it back.
+    if let Some(text) = recall_clipboard(terminal) {
+        set_clipboard_text(terminal, &text);
     }
 }
 
@@ -123,7 +162,321 @@ pub fn feed_output(terminal: &Terminal, text: &str) {
 }
 
 pub fn select_all(terminal: &Terminal) {
+    // Select-all should not dump the scrollback onto the clipboard by itself.
+    with_copy_state(terminal, |state| state.skip_autocopy = true);
     terminal.select_all();
+    with_copy_state(terminal, |state| state.skip_autocopy = false);
+}
+
+/// Pixels of movement before a press counts as a text drag.
+const DRAG_THRESHOLD_PX: f64 = 8.0;
+
+#[derive(Default)]
+struct CopyState {
+    last_text: Option<String>,
+    skip_autocopy: bool,
+    drag: Option<Drag>,
+}
+
+struct Drag {
+    x: f64,
+    y: f64,
+    last_x: f64,
+    last_y: f64,
+    col: i64,
+    row: i64,
+    moved: bool,
+    /// Selection text at button press, before VTE handles the event.
+    selection_at_press: Option<String>,
+}
+
+/// Inclusive start, exclusive end column. `end_row` is inclusive.
+#[derive(Debug, PartialEq, Eq)]
+struct TextSpan {
+    start_row: i64,
+    start_col: i64,
+    end_row: i64,
+    end_col: i64,
+}
+
+thread_local! {
+    static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
+}
+
+fn terminal_key(terminal: &Terminal) -> usize {
+    terminal.as_ptr() as usize
+}
+
+fn with_copy_state<R>(terminal: &Terminal, f: impl FnOnce(&mut CopyState) -> R) -> R {
+    COPY_STATE.with(|map| {
+        let mut map = map.borrow_mut();
+        let state = map.entry(terminal_key(terminal)).or_default();
+        f(state)
+    })
+}
+
+fn forget_copy_state(terminal: &Terminal) {
+    COPY_STATE.with(|map| {
+        map.borrow_mut().remove(&terminal_key(terminal));
+    });
+}
+
+/// Keep selected text available after a running app redraws the screen.
+///
+/// VTE pauses the PTY while the pointer is down, then applies the queued
+/// output on release. That output clears the highlight before Ctrl+Shift+C
+/// can run, and apps that turn on mouse tracking never create a VTE selection
+/// unless Shift is held. Snapshot the text as soon as a selection exists, and
+/// also copy a plain drag from the cells under the pointer.
+fn install_copy_handlers(terminal: &Terminal) {
+    terminal.connect_selection_changed(|terminal| {
+        snapshot_selection(terminal);
+    });
+
+    // Widget-relative coordinates. Deny the click so VTE (or the child, when it
+    // has mouse tracking) still receives the press.
+    let click = GestureClick::new();
+    click.set_button(gtk4::gdk::BUTTON_PRIMARY as u32);
+    click.set_propagation_phase(PropagationPhase::Capture);
+    let terminal_press = terminal.clone();
+    click.connect_pressed(move |gesture, _n, x, y| {
+        begin_drag(&terminal_press, x, y);
+        gesture.set_state(EventSequenceState::Denied);
+    });
+    let terminal_release = terminal.clone();
+    click.connect_released(move |_gesture, _n, x, y| {
+        end_drag(&terminal_release, x, y);
+    });
+    terminal.add_controller(click);
+
+    let motion = EventControllerMotion::new();
+    motion.set_propagation_phase(PropagationPhase::Capture);
+    let terminal_motion = terminal.clone();
+    motion.connect_motion(move |_controller, x, y| {
+        note_drag_motion(&terminal_motion, x, y);
+    });
+    terminal.add_controller(motion);
+
+    // Denied clicks often skip `released`. Finish from the raw release instead,
+    // using the last widget-relative point recorded above.
+    let release = EventControllerLegacy::new();
+    release.set_propagation_phase(PropagationPhase::Capture);
+    let terminal_legacy = terminal.clone();
+    release.connect_event(move |_controller, event| {
+        if event.event_type() == EventType::ButtonRelease {
+            if let Some(button) = event.downcast_ref::<ButtonEvent>() {
+                if button.button() == gtk4::gdk::BUTTON_PRIMARY as u32 {
+                    end_drag_at_last_point(&terminal_legacy);
+                }
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    terminal.add_controller(release);
+
+    let terminal_for_destroy = terminal.clone();
+    terminal.connect_destroy(move |_| forget_copy_state(&terminal_for_destroy));
+}
+
+fn begin_drag(terminal: &Terminal, x: f64, y: f64) {
+    let (col, row) = cell_at(terminal, x, y);
+    let selection_at_press = current_selection(terminal);
+    with_copy_state(terminal, |state| {
+        state.drag = Some(Drag {
+            x,
+            y,
+            last_x: x,
+            last_y: y,
+            col,
+            row,
+            moved: false,
+            selection_at_press,
+        });
+    });
+}
+
+fn note_drag_motion(terminal: &Terminal, x: f64, y: f64) {
+    with_copy_state(terminal, |state| {
+        let Some(drag) = state.drag.as_mut() else {
+            return;
+        };
+        drag.last_x = x;
+        drag.last_y = y;
+        let dx = x - drag.x;
+        let dy = y - drag.y;
+        if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+            drag.moved = true;
+        }
+    });
+}
+
+fn end_drag_at_last_point(terminal: &Terminal) {
+    let point = with_copy_state(terminal, |state| {
+        state.drag.as_ref().map(|drag| (drag.last_x, drag.last_y))
+    });
+    let Some((x, y)) = point else {
+        return;
+    };
+    end_drag(terminal, x, y);
+}
+
+fn end_drag(terminal: &Terminal, x: f64, y: f64) {
+    let drag = with_copy_state(terminal, |state| state.drag.take());
+    let Some(drag) = drag else {
+        return;
+    };
+    let dx = x - drag.x;
+    let dy = y - drag.y;
+    let moved = drag.moved || dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX;
+    if !moved {
+        return;
+    }
+    // Shift+drag (and a normal shell drag) makes VTE change the selection;
+    // selection-changed snapshots that text. A drag that leaves the selection
+    // untouched was delivered to the child, so copy the cells under the pointer.
+    if current_selection(terminal) != drag.selection_at_press {
+        return;
+    }
+    let (col, row) = cell_at(terminal, x, y);
+    copy_span(terminal, span_between(drag.col, drag.row, col, row));
+}
+
+fn snapshot_selection(terminal: &Terminal) {
+    let Some(text) = current_selection(terminal) else {
+        return;
+    };
+    let skip = with_copy_state(terminal, |state| state.skip_autocopy);
+    with_copy_state(terminal, |state| state.last_text = Some(text.clone()));
+    if !skip {
+        set_clipboard_text(terminal, &text);
+    }
+}
+
+fn current_selection(terminal: &Terminal) -> Option<String> {
+    if !terminal.has_selection() {
+        return None;
+    }
+    let text = terminal.text_selected(Format::Text)?.to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn publish_clipboard(terminal: &Terminal, text: &str) {
+    with_copy_state(terminal, |state| state.last_text = Some(text.to_string()));
+    set_clipboard_text(terminal, text);
+}
+
+fn recall_clipboard(terminal: &Terminal) -> Option<String> {
+    with_copy_state(terminal, |state| state.last_text.clone())
+}
+
+fn set_clipboard_text(terminal: &Terminal, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let terminal = terminal.clone();
+    let text = text.to_string();
+    // A clipboard write inside the button-release handler is dropped on Wayland.
+    glib::idle_add_local_once(move || {
+        terminal.display().clipboard().set_text(&text);
+    });
+}
+
+fn copy_span(terminal: &Terminal, span: TextSpan) {
+    // text_range_format wants absolute ring rows. The scrollbar's lower bound is
+    // always 0 and does not reveal that origin, so read the visible screen
+    // (already clipped to the rows on display) and index it by viewport row.
+    let Some(visible) = terminal.text_format(Format::Text) else {
+        return;
+    };
+    let columns = terminal.column_count().max(1) as usize;
+    let rows = visual_rows(visible.as_str(), columns);
+    let text = extract_span(&rows, &span);
+    if text.is_empty() {
+        return;
+    }
+    publish_clipboard(terminal, &text);
+}
+
+/// Event coordinates are in VTE's content box (CSS padding is outside it on GTK4).
+/// The row is a viewport row, matching [`visual_rows`] of [`Terminal::text_format`].
+fn cell_at(terminal: &Terminal, x: f64, y: f64) -> (i64, i64) {
+    let cw = (terminal.char_width().max(1)) as f64;
+    let ch = (terminal.char_height().max(1)) as f64;
+    let cols = terminal.column_count().max(1);
+    let rows = terminal.row_count().max(1);
+    let col = (x / cw).floor() as i64;
+    let row = (y / ch).floor() as i64;
+    (col.clamp(0, cols - 1), row.clamp(0, rows - 1))
+}
+
+/// Split VTE's visible-text dump into one string per on-screen row.
+///
+/// Soft-wrapped rows are a single line longer than `columns` with no newline.
+/// The dump ends with a newline after the last row; that is not an extra row.
+fn visual_rows(text: &str, columns: usize) -> Vec<String> {
+    let mut logical: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        logical.pop();
+    }
+    let mut rows = Vec::new();
+    for line in logical {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() || columns == 0 {
+            rows.push(line.to_string());
+            continue;
+        }
+        let mut i = 0;
+        while i < chars.len() {
+            let end = (i + columns).min(chars.len());
+            rows.push(chars[i..end].iter().collect());
+            i = end;
+        }
+    }
+    rows
+}
+
+fn extract_span(rows: &[String], span: &TextSpan) -> String {
+    if rows.is_empty() || span.start_row > span.end_row {
+        return String::new();
+    }
+    let last = rows.len() as i64 - 1;
+    let start_row = span.start_row.clamp(0, last) as usize;
+    let end_row = span.end_row.clamp(0, last) as usize;
+    let slice = |row: usize, from: i64, to: i64| -> String {
+        let chars: Vec<char> = rows[row].chars().collect();
+        let from = from.clamp(0, chars.len() as i64) as usize;
+        let to = to.clamp(from as i64, chars.len() as i64) as usize;
+        chars[from..to].iter().collect()
+    };
+    if start_row == end_row {
+        return slice(start_row, span.start_col, span.end_col);
+    }
+    let mut out = slice(start_row, span.start_col, i64::MAX);
+    for row in &rows[start_row + 1..end_row] {
+        out.push('\n');
+        out.push_str(row);
+    }
+    out.push('\n');
+    out.push_str(&slice(end_row, 0, span.end_col));
+    out
+}
+
+fn span_between(a_col: i64, a_row: i64, b_col: i64, b_row: i64) -> TextSpan {
+    let (start_col, start_row, end_col, end_row) = if (a_row, a_col) <= (b_row, b_col) {
+        (a_col, a_row, b_col, b_row)
+    } else {
+        (b_col, b_row, a_col, a_row)
+    };
+    TextSpan {
+        start_row,
+        start_col,
+        end_row,
+        end_col: end_col + 1,
+    }
 }
 
 pub fn default_title() -> String {
@@ -139,6 +492,60 @@ pub fn title_from_terminal(terminal: &Terminal) -> String {
         .map(|t| t.to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(default_title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_span, span_between, visual_rows, TextSpan};
+
+    #[test]
+    fn span_between_orders_endpoints_and_includes_the_last_cell() {
+        let span = span_between(1, 2, 4, 2);
+        assert_eq!(span.start_row, 2);
+        assert_eq!(span.start_col, 1);
+        assert_eq!(span.end_row, 2);
+        assert_eq!(span.end_col, 5);
+    }
+
+    #[test]
+    fn span_between_accepts_a_backwards_drag() {
+        let span = span_between(8, 6, 1, 3);
+        assert_eq!(span.start_row, 3);
+        assert_eq!(span.start_col, 1);
+        assert_eq!(span.end_row, 6);
+        assert_eq!(span.end_col, 9);
+    }
+
+    #[test]
+    fn span_between_covers_a_single_cell() {
+        let span = span_between(4, 7, 4, 7);
+        assert_eq!(span.start_row, 7);
+        assert_eq!(span.start_col, 4);
+        assert_eq!(span.end_row, 7);
+        assert_eq!(span.end_col, 5);
+    }
+
+    #[test]
+    fn visual_rows_drop_the_trailing_newline_and_split_soft_wraps() {
+        let rows = visual_rows("hello\nworld\n", 80);
+        assert_eq!(rows, ["hello", "world"]);
+        let wrapped = visual_rows("abcdefghij", 4);
+        assert_eq!(wrapped, ["abcd", "efgh", "ij"]);
+    }
+
+    #[test]
+    fn extract_span_reads_a_viewport_slice() {
+        let rows = visual_rows("COPYTARGET_ABC\nsecond line\n", 80);
+        let span = TextSpan {
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 11,
+        };
+        assert_eq!(extract_span(&rows, &span), "COPYTARGET_");
+        let span = span_between(0, 0, 5, 1);
+        assert_eq!(extract_span(&rows, &span), "COPYTARGET_ABC\nsecond");
+    }
 }
 
 fn shorten_path(path: &std::path::Path) -> String {

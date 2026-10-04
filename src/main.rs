@@ -6,6 +6,8 @@ mod context_menu;
 mod env_context;
 mod launch;
 mod llm;
+mod osc52;
+mod pty_bridge;
 mod settings;
 mod settings_ui;
 mod tab_bar;

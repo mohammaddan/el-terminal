@@ -4,9 +4,9 @@ use crate::settings::{
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, Dialog, DropDown, Entry,
-    EventControllerScroll, EventControllerScrollFlags, Label, ListScrollFlags, ListView,
-    Orientation, PasswordEntry, SpinButton, Widget, Window,
+    Align, Box as GtkBox, Button, CheckButton, Dialog, DropDown, Entry, EventControllerScroll,
+    EventControllerScrollFlags, Label, ListScrollFlags, ListView, Orientation, PasswordEntry,
+    SpinButton, Widget, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -319,11 +319,7 @@ fn wire_theme_dropdown_scroll_to_active(dropdown: &DropDown) {
                     let list = list.clone();
                     // Wait a frame so the list has a size before scrolling.
                     glib::idle_add_local_once(move || {
-                        list.scroll_to(
-                            pos,
-                            ListScrollFlags::FOCUS | ListScrollFlags::SELECT,
-                            None,
-                        );
+                        list.scroll_to(pos, ListScrollFlags::FOCUS | ListScrollFlags::SELECT, None);
                     });
                 }
             ));

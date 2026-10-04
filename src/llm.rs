@@ -459,7 +459,8 @@ fn try_parse_json_commands(raw: &str) -> Result<Vec<String>, String> {
                         }
                     }
                     Value::Object(obj) => {
-                        if let Some(Value::String(s)) = obj.get("command").or_else(|| obj.get("cmd"))
+                        if let Some(Value::String(s)) =
+                            obj.get("command").or_else(|| obj.get("cmd"))
                         {
                             let s = s.trim();
                             if !s.is_empty() {

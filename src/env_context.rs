@@ -96,8 +96,7 @@ impl TerminalContext {
         match self.kind {
             EnvKind::Unknown => {
                 lines.push(
-                    "- Detected session: could not identify a specific REPL or DB client."
-                        .into(),
+                    "- Detected session: could not identify a specific REPL or DB client.".into(),
                 );
                 lines.push(
                     "- Assume a general Linux terminal. Prefer portable shell commands for this shell."
@@ -123,10 +122,7 @@ impl TerminalContext {
             }
         }
 
-        lines.push(
-            "- Treat this block as a mandatory pre-prompt for the user's question."
-                .into(),
-        );
+        lines.push("- Treat this block as a mandatory pre-prompt for the user's question.".into());
 
         lines.join("\n")
     }
@@ -239,9 +235,7 @@ pub fn detect_kind(ctx: &TerminalContext) -> EnvKind {
     if contains_any(&haystack, &["redis-cli", "redis>"]) {
         return EnvKind::Redis;
     }
-    if (haystack.contains(">>>") || haystack.contains("ipython"))
-        && !haystack.contains("node>")
-    {
+    if (haystack.contains(">>>") || haystack.contains("ipython")) && !haystack.contains("node>") {
         return EnvKind::Python;
     }
     if contains_any(&haystack, &["node>", "nodejs"]) {

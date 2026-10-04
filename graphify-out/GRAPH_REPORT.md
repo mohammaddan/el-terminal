@@ -1,16 +1,16 @@
-# Graph Report - terminal-emulator  (2026-08-22)
+# Graph Report - terminal-emulator  (2026-10-03)
 
 ## Corpus Check
-- 184 files · ~99,870 words
+- 186 files · ~102,954 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
-- 372 nodes · 787 edges · 22 communities (18 shown, 4 thin omitted)
-- Extraction: 99% EXTRACTED · 1% INFERRED · 0% AMBIGUOUS · INFERRED: 4 edges (avg confidence: 0.8)
+- 440 nodes · 983 edges · 24 communities (20 shown, 4 thin omitted)
+- Extraction: 100% EXTRACTED · 0% INFERRED · 0% AMBIGUOUS · INFERRED: 4 edges (avg confidence: 0.8)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `eb364104`
+- Built from commit: `f2eb8006`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -36,18 +36,20 @@
 - [[_COMMUNITY_prerm|prerm]]
 - [[_COMMUNITY_AppSettings|AppSettings]]
 - [[_COMMUNITY_terminal_links.rs|terminal_links.rs]]
+- [[_COMMUNITY_spawn|spawn]]
+- [[_COMMUNITY_osc52.rs|osc52.rs]]
 
 ## God Nodes (most connected - your core abstractions)
 1. `AppState` - 39 edges
 2. `AppSettings` - 24 edges
 3. `AskPanel` - 20 edges
-4. `parse_reply()` - 13 edges
-5. `build_ui()` - 12 edges
-6. `ThemeStyle` - 11 edges
-7. `open_settings_dialog()` - 11 edges
-8. `TerminalContext` - 10 edges
-9. `ask()` - 10 edges
-10. `parse_commands()` - 10 edges
+4. `spawn()` - 17 edges
+5. `with_copy_state()` - 14 edges
+6. `parse_reply()` - 13 edges
+7. `build_ui()` - 12 edges
+8. `ThemeStyle` - 11 edges
+9. `open_settings_dialog()` - 11 edges
+10. `TerminalContext` - 10 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `run_shell_ask()` --calls--> `open_settings()`  [INFERRED]
@@ -64,11 +66,11 @@
 ## Import Cycles
 - None detected.
 
-## Communities (22 total, 4 thin omitted)
+## Communities (24 total, 4 thin omitted)
 
 ### Community 0 - "terminal_tab.rs"
-Cohesion: 0.20
-Nodes (20): RGBA, apply_font(), apply_palette(), copy_selection(), create_terminal(), create_terminal_with(), default_title(), feed_output() (+12 more)
+Cohesion: 0.12
+Nodes (49): FnOnce, R, RGBA, apply_font(), apply_palette(), begin_drag(), cell_at(), copy_selection() (+41 more)
 
 ### Community 1 - "tab_bar.rs"
 Cohesion: 0.36
@@ -134,6 +136,14 @@ Nodes (24): AppSettings, bundled_themes_dirs(), default_ask_prefix(), default_th
 Cohesion: 0.20
 Nodes (17): find_escape_end(), is_url_char(), link_color_for(), linkify(), linkify_skips_existing_escape_sequences(), linkify_wraps_http_url_with_color_and_hyperlink(), normalize_uri(), open_uri() (+9 more)
 
+### Community 22 - "spawn"
+Cohesion: 0.22
+Nodes (25): Child, OwnedFd, Send, drain(), dup_fd(), open_pty_pair(), open_slave(), os_pipe() (+17 more)
+
+### Community 23 - "osc52.rs"
+Cohesion: 0.31
+Nodes (10): base64_hello(), clipboard_payload(), decode_base64(), decodes_bel_terminated_clipboard_write(), decodes_sequence_split_across_chunks(), Osc52Sniffer, osc_end(), Option (+2 more)
+
 ## Knowledge Gaps
 - **11 isolated node(s):** `Features`, `Shortcuts`, `Dependencies`, `Build & run`, `CLI` (+6 more)
   These have ≤1 connection - possible missing edges or undocumented components.
@@ -143,16 +153,16 @@ Nodes (17): find_escape_end(), is_url_char(), link_color_for(), linkify(), linki
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `AppSettings` connect `AppSettings` to `terminal_tab.rs`, `Rc`, `Tab`, `build_ui`, `open_settings_dialog`?**
-  _High betweenness centrality (0.145) - this node is a cross-community bridge._
+  _High betweenness centrality (0.108) - this node is a cross-community bridge._
 - **Why does `TerminalContext` connect `env_context.rs` to `Rc`, `build_ui`?**
-  _High betweenness centrality (0.097) - this node is a cross-community bridge._
+  _High betweenness centrality (0.076) - this node is a cross-community bridge._
 - **Why does `AppState` connect `Tab` to `app.rs`, `Rc`, `AppSettings`?**
-  _High betweenness centrality (0.093) - this node is a cross-community bridge._
+  _High betweenness centrality (0.068) - this node is a cross-community bridge._
 - **What connects `Features`, `Shortcuts`, `Dependencies` to the rest of the system?**
   _11 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Should `terminal_tab.rs` be split into smaller, more focused modules?**
+  _Cohesion score 0.11510204081632654 - nodes in this community are weakly interconnected._
 - **Should `Rc` be split into smaller, more focused modules?**
   _Cohesion score 0.10526315789473684 - nodes in this community are weakly interconnected._
 - **Should `Terminal Emulator` be split into smaller, more focused modules?**
   _Cohesion score 0.14285714285714285 - nodes in this community are weakly interconnected._
-- **Should `Tab` be split into smaller, more focused modules?**
-  _Cohesion score 0.08892921960072596 - nodes in this community are weakly interconnected._

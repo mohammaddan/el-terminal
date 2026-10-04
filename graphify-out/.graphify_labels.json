@@ -20,5 +20,7 @@
   "18": "postrm",
   "19": "prerm",
   "20": "AppSettings",
-  "21": "terminal_links.rs"
+  "21": "terminal_links.rs",
+  "22": "spawn",
+  "23": "osc52.rs"
 }

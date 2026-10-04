@@ -2,10 +2,7 @@ use gtk4::prelude::*;
 use gtk4::{gio, PopoverMenu};
 
 /// Right-click context menu for a terminal pane.
-pub fn attach_context_menu(
-    terminal: &impl IsA<gtk4::Widget>,
-    on_open: impl Fn() + 'static,
-) {
+pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn() + 'static) {
     let menu = gio::Menu::new();
     menu.append(Some("Copy"), Some("win.copy"));
     menu.append(Some("Paste"), Some("win.paste"));
@@ -44,12 +41,7 @@ pub fn attach_context_menu(
     gesture.connect_pressed(move |gesture, _n, x, y| {
         gesture.set_state(gtk4::EventSequenceState::Claimed);
         on_open();
-        popover_c.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(
-            x as i32,
-            y as i32,
-            1,
-            1,
-        )));
+        popover_c.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         popover_c.popup();
     });
 

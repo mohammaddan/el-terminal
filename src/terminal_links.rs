@@ -18,7 +18,8 @@ thread_local! {
 }
 
 /// Detect http(s), www., and file:// URLs for Ctrl+click and middle-click open.
-const URL_MATCH_PATTERN: &str = r"(?:(?:https?|ftp)://|www\.|file://)[-A-Za-z0-9+&@#/%?=~_|!:,.;]+[-A-Za-z0-9+&@#/%=~_|]";
+const URL_MATCH_PATTERN: &str =
+    r"(?:(?:https?|ftp)://|www\.|file://)[-A-Za-z0-9+&@#/%?=~_|!:,.;]+[-A-Za-z0-9+&@#/%=~_|]";
 
 pub fn set_link_color(terminal: &Terminal, color: &str) {
     LINK_COLORS.with(|colors| {
@@ -60,11 +61,17 @@ pub fn wire_clicks(terminal: &Terminal, window: &ApplicationWindow) {
             let button = gesture.current_button();
             let ctrl = gesture
                 .current_event()
-                .map(|event| event.modifier_state().contains(gdk::ModifierType::CONTROL_MASK))
+                .map(|event| {
+                    event
+                        .modifier_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK)
+                })
                 .unwrap_or(false);
 
-            // Left-click opens only with Ctrl (preserves drag-to-select). Middle-click always opens.
+            // Left-click opens only with Ctrl. Deny the sequence so this gesture
+            // does not keep the press and block drag-to-select.
             if button == gdk::BUTTON_PRIMARY as u32 && !ctrl {
+                gesture.set_state(gtk4::EventSequenceState::Denied);
                 return;
             }
             if button != gdk::BUTTON_PRIMARY as u32 && button != gdk::BUTTON_MIDDLE as u32 {
@@ -185,7 +192,10 @@ fn scan_url(text: &str, start: usize) -> Option<(String, usize)> {
 
     while end > start + skip {
         let ch = text[..end].chars().last().unwrap();
-        if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '>' | '"' | '\'') {
+        if matches!(
+            ch,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '>' | '"' | '\''
+        ) {
             end -= ch.len_utf8();
         } else {
             break;
@@ -203,8 +213,22 @@ fn is_url_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric()
         || matches!(
             ch,
-            '-' | '+' | '&' | '@' | '#' | '/' | '%' | '?' | '=' | '~' | '_' | '.' | ',' | ';' | ':'
-                | '!' | '|'
+            '-' | '+'
+                | '&'
+                | '@'
+                | '#'
+                | '/'
+                | '%'
+                | '?'
+                | '='
+                | '~'
+                | '_'
+                | '.'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '|'
         )
 }
 
@@ -243,15 +267,11 @@ fn open_uri(uri: &str, window: &ApplicationWindow) {
     }
     let uri_owned = uri.to_string();
     let launcher = UriLauncher::new(uri);
-    launcher.launch(
-        Some(window),
-        None::<&gio::Cancellable>,
-        move |result| {
-            if let Err(err) = result {
-                eprintln!("failed to open link {uri_owned}: {err}");
-            }
-        },
-    );
+    launcher.launch(Some(window), None::<&gio::Cancellable>, move |result| {
+        if let Err(err) = result {
+            eprintln!("failed to open link {uri_owned}: {err}");
+        }
+    });
 }
 
 #[cfg(test)]
@@ -275,9 +295,6 @@ mod tests {
 
     #[test]
     fn normalize_uri_adds_https_for_www() {
-        assert_eq!(
-            normalize_uri("www.example.com"),
-            "https://www.example.com"
-        );
+        assert_eq!(normalize_uri("www.example.com"), "https://www.example.com");
     }
 }

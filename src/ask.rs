@@ -407,10 +407,7 @@ pub fn run_shell_ask(
                 glib::ControlFlow::Break
             }
             Ok(Err(err)) => {
-                terminal_tab::feed_output(
-                    &term,
-                    &format!("\x1b[31mask error:\x1b[0m {err}\r\n"),
-                );
+                terminal_tab::feed_output(&term, &format!("\x1b[31mask error:\x1b[0m {err}\r\n"));
                 terminal_tab::feed_text(&term, "\n");
                 glib::ControlFlow::Break
             }
@@ -470,8 +467,7 @@ pub fn build_ask_button() -> Button {
 pub fn current_input_line(terminal: &Terminal) -> Option<String> {
     let (col, row) = terminal.cursor_position();
     let (text, _) = terminal.text_range_format(Format::Text, row, 0, row, col.max(0));
-    text.map(|t| t.to_string())
-        .filter(|t| !t.trim().is_empty())
+    text.map(|t| t.to_string()).filter(|t| !t.trim().is_empty())
 }
 
 /// If `line` is an Ask request using `prefix`, return the question text.

@@ -40,12 +40,7 @@ impl ChromeBackground {
         &self.area
     }
 
-    pub fn apply_style(
-        &self,
-        radius: f64,
-        fill: [f64; 4],
-        border: [f64; 4],
-    ) {
+    pub fn apply_style(&self, radius: f64, fill: [f64; 4], border: [f64; 4]) {
         {
             let mut paint = self.paint.borrow_mut();
             paint.radius = radius;
