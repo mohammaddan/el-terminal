@@ -2,6 +2,7 @@ use crate::ask::{self, AskPanel};
 use crate::chrome::{self, ChromeBackground};
 use crate::context_menu;
 use crate::launch;
+use crate::search_bar::SearchBar;
 use crate::settings::{AppSettings, FONT_SIZE_MAX, FONT_SIZE_MIN};
 use crate::settings_ui;
 use crate::tab_bar;
@@ -49,6 +50,7 @@ struct AppState {
     chrome: ChromeBackground,
     style_provider: CssProvider,
     ask_panel: RefCell<Option<Rc<AskPanel>>>,
+    search_bar: RefCell<Option<Rc<SearchBar>>>,
     /// Consumed by the first tab only (`--command` / `-e`).
     pending_command: RefCell<Option<String>>,
     /// Absolute cwd for the first pane (`--working-directory` / `--dir`).
@@ -134,7 +136,10 @@ pub fn build_ui(app: &Application) {
     stack.set_transition_type(StackTransitionType::None);
     stack.set_hexpand(true);
     stack.set_vexpand(true);
-    host.append(&stack);
+    // The search bar floats over the terminals so opening it never resizes them.
+    let terminal_overlay = Overlay::new();
+    terminal_overlay.set_child(Some(&stack));
+    host.append(&terminal_overlay);
 
     // Content row: terminal host + Ask side panel
     let content_row = GtkBox::new(Orientation::Horizontal, 0);
@@ -182,10 +187,18 @@ pub fn build_ui(app: &Application) {
         chrome: chrome_bg,
         style_provider,
         ask_panel: RefCell::new(Some(ask_panel.clone())),
+        search_bar: RefCell::new(None),
         pending_command: RefCell::new(launch_opts.command),
         pending_cwd: RefCell::new(launch_opts.working_directory),
     });
     apply_theme_style(&state);
+
+    let search_bar = {
+        let weak = Rc::downgrade(&state);
+        SearchBar::build(move || weak.upgrade().and_then(|s| active_terminal(&s)))
+    };
+    terminal_overlay.add_overlay(search_bar.widget());
+    *state.search_bar.borrow_mut() = Some(search_bar);
 
     AskPanel::connect_ask(
         &ask_panel,
@@ -470,6 +483,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Close Tab"), Some("win.close-tab"));
     menu.append(Some("Split Right"), Some("win.split-right"));
     menu.append(Some("Split Down"), Some("win.split-down"));
+    menu.append(Some("Find…"), Some("win.find"));
     menu.append(Some("Ask…"), Some("win.ask"));
     menu.append(Some("Settings…"), Some("win.settings"));
     menu.append(Some("Quit"), Some("win.quit"));
@@ -501,6 +515,14 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         move |_, _| open_settings(&state)
     ));
     state.window.add_action(&settings_action);
+
+    let find_action = gio::SimpleAction::new("find", None);
+    find_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| open_search(&state)
+    ));
+    state.window.add_action(&find_action);
 
     let ask_action = gio::SimpleAction::new("ask", None);
     ask_action.connect_activate(clone!(
@@ -615,6 +637,7 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
     app.set_accels_for_action("win.quit", &["<Control><Shift>q"]);
     app.set_accels_for_action("win.settings", &["<Control><Shift>comma"]);
     app.set_accels_for_action("win.ask", &["<Control><Shift>slash"]);
+    app.set_accels_for_action("win.find", &["<Control><Shift>f"]);
     app.set_accels_for_action("win.prev-tab", &["<Control>Page_Up", "<Control>KP_Page_Up"]);
     app.set_accels_for_action(
         "win.next-tab",
@@ -755,6 +778,12 @@ fn open_settings(state: &Rc<AppState>) {
             }
         ),
     );
+}
+
+fn open_search(state: &AppState) {
+    if let Some(bar) = state.search_bar.borrow().as_ref() {
+        bar.open();
+    }
 }
 
 fn toggle_ask(state: &AppState) {

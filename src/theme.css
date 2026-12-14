@@ -328,3 +328,56 @@ popover.menu modelbutton:hover {
 .ask-run:hover {
   background-color: alpha(@accent_blue, 0.35);
 }
+
+/* Scrollback search bar (floats over the terminal, top-right) */
+.search-bar {
+  background-color: @popover_bg;
+  border: 1px solid @border_subtle;
+  border-radius: 8px;
+  padding: 4px;
+  margin: 8px 12px;
+}
+
+.search-entry {
+  background-color: @ask_prompt_bg;
+  color: @fg_primary;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  min-height: 26px;
+  font-family: "JetBrains Mono", "Fira Code", monospace;
+  font-size: 12px;
+}
+
+.search-entry.error {
+  border-color: alpha(@danger, 0.6);
+}
+
+.search-status {
+  color: @danger;
+  font-size: 11px;
+  margin: 0 4px;
+}
+
+.search-toggle,
+.search-nav {
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: @fg_muted;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 4px;
+  font-family: "JetBrains Mono", "Fira Code", monospace;
+  font-size: 11px;
+}
+
+.search-toggle:hover,
+.search-nav:hover {
+  background-color: alpha(@fg_primary, 0.10);
+  color: @fg_primary;
+}
+
+.search-toggle:checked {
+  background-color: alpha(@accent_blue, 0.22);
+  color: @fg_primary;
+}

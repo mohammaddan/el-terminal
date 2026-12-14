@@ -15,7 +15,8 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 **Terminal**
 - Multi-tab sessions (each pane has its own PTY / `$SHELL`)
 - Split panes within a tab (resizable; nestable)
-- Right-click context menu: Copy, Paste, Select All, New Tab, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
+- Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
+- Right-click context menu: Copy, Paste, Select All, Find, New Tab, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
 - Ctrl+scroll to zoom font size (persisted)
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
@@ -41,6 +42,9 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 |----------|--------|
 | `Ctrl+Shift+C` / `V` | Copy / Paste |
 | `Ctrl+Shift+A` | Select all |
+| `Ctrl+Shift+F` | Search scrollback (prefills a one-line selection) |
+| `Enter` / `Shift+Enter` in search | Previous (older) / next (newer) match; `Ctrl+Shift+G` / `Ctrl+G` also work |
+| `Esc` in search | Close search and return to the terminal |
 | `Ctrl+Shift+T` | New tab |
 | `Ctrl+PageUp` / `PageDown` | Previous / next tab |
 | `Ctrl+Shift+W` | Close pane (or tab if last pane) |

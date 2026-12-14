@@ -7,6 +7,7 @@ pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn()
     menu.append(Some("Copy"), Some("win.copy"));
     menu.append(Some("Paste"), Some("win.paste"));
     menu.append(Some("Select All"), Some("win.select-all"));
+    menu.append(Some("Find…"), Some("win.find"));
 
     let tab_section = gio::Menu::new();
     tab_section.append(Some("New Tab"), Some("win.new-tab"));
