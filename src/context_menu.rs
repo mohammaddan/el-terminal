@@ -46,8 +46,15 @@ pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn()
     });
 
     terminal.add_controller(gesture);
-    // Gesture closure holds the popover; keep an extra strong ref on the widget tree.
-    std::mem::forget(popover);
+
+    // The terminal does not unparent children it did not create, so detach the
+    // popover while the terminal is being disposed. Otherwise GTK warns that the
+    // terminal is finalized with children left. The gesture closure keeps the
+    // popover alive until then; the popover does not reference the terminal.
+    terminal.as_ref().connect_destroy(move |_| {
+        popover.popdown();
+        popover.unparent();
+    });
 }
 
 pub fn install_window_actions(
