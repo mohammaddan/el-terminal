@@ -231,6 +231,22 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+/// The directory the pane's shell is in, if it is known to be local.
+///
+/// Reads the shell's real cwd when it runs behind the PTY bridge; otherwise
+/// falls back to what the shell reported over OSC 7.
+pub fn shell_cwd(terminal: &Terminal) -> Option<String> {
+    let from_proc = BRIDGES.with(|map| {
+        map.borrow()
+            .get(&terminal_key(terminal))
+            .and_then(|(handle, _)| handle.shell_cwd())
+    });
+    from_proc.or_else(|| {
+        let uri = terminal.current_directory_uri()?;
+        crate::session::local_dir_from_uri(&uri, &glib::host_name())
+    })
+}
+
 /// Tell the terminal's bridge (if any) to copy VTE's PTY size to the shell now.
 fn sync_bridge_size(terminal: &Terminal) {
     BRIDGES.with(|map| {

@@ -326,6 +326,10 @@ impl ClipboardWrite {
     }
 }
 
+fn default_restore_session() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: String,
@@ -343,6 +347,9 @@ pub struct AppSettings {
     /// Whether programs may set the clipboard with OSC 52.
     #[serde(default)]
     pub clipboard_write: ClipboardWrite,
+    /// Reopen the last window's tabs, splits and directories on startup.
+    #[serde(default = "default_restore_session")]
+    pub restore_session: bool,
     /// Active theme style (UI + chrome + VTE). Missing on old configs → preset for `theme`.
     #[serde(default = "default_theme_style")]
     pub style: ThemeStyle,
@@ -362,6 +369,7 @@ impl Default for AppSettings {
             ask_prefix: ASK_PREFIX_DEFAULT.into(),
             ask_share_terminal_context: false,
             clipboard_write: ClipboardWrite::Ask,
+            restore_session: true,
         }
     }
 }

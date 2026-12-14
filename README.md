@@ -25,6 +25,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - OpenAI-compatible LLM: endpoint, API key, model
 - In-shell Ask prefix (default `??`)
 - Opt-in **Share terminal context with Ask AI** (off by default)
+- **Startup → Restore tabs and splits from last session** (on by default): closing a window saves its tabs, splits, divider positions, focused pane and each shell's folder to `~/.config/el-terminal/session.json`; the next start reopens them. Only the first window restores (others start fresh), and launches with `--command` or `--working-directory` never restore. Running programs are not restarted, only shells in the same folders.
 - **Clipboard → Programs copying**: whether programs may set the clipboard with OSC 52 (Codex, vim, tmux over SSH): *Ask each time* (default), *Always allow*, or *Never allow*. The prompt shows which tab is asking and a preview of the text, and offers *Always Allow in This Tab*. Your own Copy is never blocked.
 - Stored at `~/.config/el-terminal/settings.json`
 

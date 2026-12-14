@@ -38,9 +38,18 @@ const WAKE_RESIZE: u8 = 2;
 /// Controls a running bridge thread.
 pub struct BridgeHandle {
     wake: Arc<OwnedFd>,
+    /// The shell process started by this bridge.
+    pid: u32,
 }
 
 impl BridgeHandle {
+    /// The shell's current directory, read from `/proc`. Works for every
+    /// shell, unlike OSC 7, which needs shell integration (e.g. `vte.sh`).
+    pub fn shell_cwd(&self) -> Option<String> {
+        let path = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
+        path.to_str().map(str::to_string)
+    }
+
     /// Stop the thread. Dropping the bridge closes the shell's PTY master,
     /// which hangs up the shell.
     pub fn stop(&self) {
@@ -99,7 +108,7 @@ pub fn spawn(
         })
         .expect("pty bridge thread");
 
-    Ok(BridgeHandle { wake: wake_w })
+    Ok(BridgeHandle { wake: wake_w, pid })
 }
 
 fn run_bridge(
@@ -477,6 +486,7 @@ mod tests {
         });
         let handle = BridgeHandle {
             wake: Arc::new(wake_w),
+            pid: std::process::id(),
         };
 
         let wait_for = |want: (u16, u16)| {

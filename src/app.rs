@@ -3,6 +3,7 @@ use crate::chrome::{self, ChromeBackground};
 use crate::context_menu;
 use crate::launch;
 use crate::search_bar::SearchBar;
+use crate::session::{self, Node, Session, SplitDirection, TabLayout};
 use crate::settings::{AppSettings, FONT_SIZE_MAX, FONT_SIZE_MIN};
 use crate::settings_ui;
 use crate::tab_bar;
@@ -51,6 +52,8 @@ struct AppState {
     style_provider: CssProvider,
     ask_panel: RefCell<Option<Rc<AskPanel>>>,
     search_bar: RefCell<Option<Rc<SearchBar>>>,
+    /// Held while this window is open, so other launches know it is running.
+    _instance_lock: Option<session::InstanceLock>,
     /// Consumed by the first tab only (`--command` / `-e`).
     pending_command: RefCell<Option<String>>,
     /// Absolute cwd for the first pane (`--working-directory` / `--dir`).
@@ -168,6 +171,7 @@ pub fn build_ui(app: &Application) {
     crate::blur::install(&window);
 
     let settings = AppSettings::load();
+    let (instance_lock, only_window) = session::acquire_instance_lock();
 
     let style_provider = CssProvider::new();
     gtk4::style_context_add_provider_for_display(
@@ -188,6 +192,7 @@ pub fn build_ui(app: &Application) {
         style_provider,
         ask_panel: RefCell::new(Some(ask_panel.clone())),
         search_bar: RefCell::new(None),
+        _instance_lock: instance_lock,
         pending_command: RefCell::new(launch_opts.command),
         pending_cwd: RefCell::new(launch_opts.working_directory),
     });
@@ -236,8 +241,114 @@ pub fn build_ui(app: &Application) {
         ask_btn.connect_clicked(move |_| toggle_ask(&s));
     }
 
-    add_tab(&state);
+    {
+        let weak = Rc::downgrade(&state);
+        state.window.connect_close_request(move |_| {
+            if let Some(state) = weak.upgrade() {
+                save_session(&state);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Restore only in the first window, and not when the launch asked for a
+    // specific command or folder.
+    let explicit_launch =
+        state.pending_command.borrow().is_some() || state.pending_cwd.borrow().is_some();
+    let restored = state.settings.borrow().restore_session
+        && only_window
+        && !explicit_launch
+        && session::load().is_some_and(|saved| restore_session(&state, &saved));
+    if !restored {
+        add_tab(&state);
+    }
     state.window.present();
+}
+
+/// Rebuild the saved tabs. False when nothing could be restored.
+fn restore_session(state: &Rc<AppState>, saved: &Session) -> bool {
+    for layout in &saved.tabs {
+        add_tab_with(state, Some(layout));
+    }
+    let name = state
+        .tabs
+        .borrow()
+        .get(saved.active_tab)
+        .map(|t| t.name.clone());
+    match name {
+        Some(name) => {
+            select_tab_by_name(state, &name);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Remember this window's tabs for the next start (or forget them when
+/// restore is turned off).
+fn save_session(state: &AppState) {
+    if !state.settings.borrow().restore_session {
+        session::clear();
+        return;
+    }
+    let tabs: Vec<TabLayout> = state
+        .tabs
+        .borrow()
+        .iter()
+        .map(|tab| {
+            let mut terminals = Vec::new();
+            let root = layout_from_widget(&tab.root, &mut terminals);
+            let focused = tab.focused.get();
+            let focused_pane = tab
+                .panes
+                .iter()
+                .find(|p| p.id == focused)
+                .and_then(|p| terminals.iter().position(|t| *t == p.terminal))
+                .unwrap_or(0);
+            TabLayout { focused_pane, root }
+        })
+        .collect();
+    if tabs.is_empty() {
+        return;
+    }
+    if let Err(err) = session::save(&Session::new(state.active.get(), tabs)) {
+        eprintln!("failed to save session: {err}");
+    }
+}
+
+/// Describe a tab's widget tree. `terminals` collects panes in layout order.
+fn layout_from_widget(widget: &Widget, terminals: &mut Vec<Terminal>) -> Node {
+    if let Some(terminal) = widget.downcast_ref::<Terminal>() {
+        terminals.push(terminal.clone());
+        return Node::Pane {
+            cwd: terminal_tab::shell_cwd(terminal),
+        };
+    }
+    if let Some(paned) = widget.downcast_ref::<Paned>() {
+        let (start, end) = (paned.start_child(), paned.end_child());
+        return match (start, end) {
+            (Some(start), Some(end)) => {
+                let (direction, size) = match paned.orientation() {
+                    Orientation::Vertical => (SplitDirection::Vertical, paned.height()),
+                    _ => (SplitDirection::Horizontal, paned.width()),
+                };
+                let ratio = if size > 0 {
+                    f64::from(paned.position()) / f64::from(size)
+                } else {
+                    0.5
+                };
+                Node::Split {
+                    direction,
+                    ratio,
+                    start: Box::new(layout_from_widget(&start, terminals)),
+                    end: Box::new(layout_from_widget(&end, terminals)),
+                }
+            }
+            (Some(only), None) | (None, Some(only)) => layout_from_widget(&only, terminals),
+            (None, None) => Node::Pane { cwd: None },
+        };
+    }
+    Node::Pane { cwd: None }
 }
 
 fn apply_working_directory(dir: &str) {
@@ -863,27 +974,45 @@ fn update_tabs_visibility(state: &AppState) {
 }
 
 fn add_tab(state: &Rc<AppState>) {
+    add_tab_with(state, None);
+}
+
+/// Open a tab: a single new shell, or the splits and folders of `layout`.
+fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
     let id = next_id(state);
     let name = format!("tab-{id}");
     let accent = terminal_tab::ACCENT_CLASSES[(id as usize) % terminal_tab::ACCENT_CLASSES.len()];
 
-    let pane_id = next_id(state);
-    let command = state.pending_command.borrow_mut().take();
-    let working_directory = state.pending_cwd.borrow_mut().take();
-    let terminal = terminal_tab::create_terminal_with(
-        &state.settings.borrow(),
-        SpawnOpts {
-            working_directory,
-            command,
-        },
-    );
-    let title = terminal_tab::default_title();
+    let mut panes = Vec::new();
+    let root: Widget = match layout {
+        Some(layout) => build_layout(state, &name, &layout.root, &mut panes),
+        None => {
+            let command = state.pending_command.borrow_mut().take();
+            let working_directory = state.pending_cwd.borrow_mut().take();
+            let opts = SpawnOpts {
+                working_directory,
+                command,
+            };
+            build_pane(state, &name, opts, &mut panes)
+        }
+    };
+    let focused_id = layout
+        .and_then(|l| panes.get(l.focused_pane))
+        .or(panes.first())
+        .map(|p| p.id)
+        .unwrap_or_default();
+    let focused_terminal = panes
+        .iter()
+        .find(|p| p.id == focused_id)
+        .map(|p| p.terminal.clone());
+    let title = focused_terminal
+        .as_ref()
+        .map(terminal_tab::title_from_terminal)
+        .unwrap_or_else(terminal_tab::default_title);
 
     let (pill, label, close_btn) = tab_bar::build_tab_pill(&title, accent, false);
-    state.stack.add_named(&terminal, Some(&name));
+    state.stack.add_named(&root, Some(&name));
     state.tab_strip.append(&pill);
-
-    wire_pane(state, &name, pane_id, &terminal);
 
     {
         let click = GestureClick::new();
@@ -923,19 +1052,74 @@ fn add_tab(state: &Rc<AppState>) {
 
     state.tabs.borrow_mut().push(Tab {
         name: name.clone(),
-        root: terminal.clone().upcast(),
-        panes: vec![Pane {
-            id: pane_id,
-            terminal: terminal.clone(),
-        }],
-        focused: Cell::new(pane_id),
+        root,
+        panes,
+        focused: Cell::new(focused_id),
         pill,
         label,
     });
 
     update_tabs_visibility(state);
     select_tab_by_name(state, &name);
-    terminal.grab_focus();
+    if let Some(terminal) = focused_terminal {
+        terminal.grab_focus();
+    }
+}
+
+/// One new shell in `tab_name`, registered in `panes`.
+fn build_pane(state: &Rc<AppState>, tab_name: &str, opts: SpawnOpts, panes: &mut Vec<Pane>) -> Widget {
+    let pane_id = next_id(state);
+    let terminal = terminal_tab::create_terminal_with(&state.settings.borrow(), opts);
+    wire_pane(state, tab_name, pane_id, &terminal);
+    panes.push(Pane {
+        id: pane_id,
+        terminal: terminal.clone(),
+    });
+    terminal.upcast()
+}
+
+/// Recreate a saved split tree, starting each shell in its saved folder.
+fn build_layout(state: &Rc<AppState>, tab_name: &str, node: &Node, panes: &mut Vec<Pane>) -> Widget {
+    match node {
+        Node::Pane { cwd } => {
+            let opts = SpawnOpts {
+                working_directory: cwd.clone(),
+                command: None,
+            };
+            build_pane(state, tab_name, opts, panes)
+        }
+        Node::Split {
+            direction,
+            ratio,
+            start,
+            end,
+        } => {
+            let orientation = match direction {
+                SplitDirection::Horizontal => Orientation::Horizontal,
+                SplitDirection::Vertical => Orientation::Vertical,
+            };
+            let paned = new_paned(orientation);
+            let start = build_layout(state, tab_name, start, panes);
+            let end = build_layout(state, tab_name, end, panes);
+            paned.set_start_child(Some(&start));
+            paned.set_end_child(Some(&end));
+            set_paned_ratio(&paned, orientation, *ratio);
+            paned.upcast()
+        }
+    }
+}
+
+fn new_paned(orientation: Orientation) -> Paned {
+    let paned = Paned::new(orientation);
+    paned.add_css_class("terminal-paned");
+    paned.set_hexpand(true);
+    paned.set_vexpand(true);
+    paned.set_wide_handle(true);
+    paned.set_resize_start_child(true);
+    paned.set_resize_end_child(true);
+    paned.set_shrink_start_child(false);
+    paned.set_shrink_end_child(false);
+    paned
 }
 
 fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Terminal) {
@@ -1213,15 +1397,7 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
     let new_pane_id = next_id(state);
     let new_terminal = terminal_tab::create_terminal(&state.settings.borrow());
 
-    let paned = Paned::new(orientation);
-    paned.add_css_class("terminal-paned");
-    paned.set_hexpand(true);
-    paned.set_vexpand(true);
-    paned.set_wide_handle(true);
-    paned.set_resize_start_child(true);
-    paned.set_resize_end_child(true);
-    paned.set_shrink_start_child(false);
-    paned.set_shrink_end_child(false);
+    let paned = new_paned(orientation);
 
     let Some(parent) = terminal.parent() else {
         return;
@@ -1284,18 +1460,23 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
 }
 
 fn balance_paned(paned: &Paned, orientation: Orientation) {
+    set_paned_ratio(paned, orientation, 0.5);
+}
+
+/// Put the divider at `ratio` of the split's size once it has one.
+fn set_paned_ratio(paned: &Paned, orientation: Orientation, ratio: f64) {
     // Nested splits are often already mapped by the time we run, so connect_map
     // can miss. Retry briefly until the paned has a real size.
     let paned = paned.clone();
     let attempts = Rc::new(Cell::new(0u32));
     glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-        let mid = match orientation {
-            Orientation::Horizontal => paned.width() / 2,
-            Orientation::Vertical => paned.height() / 2,
+        let size = match orientation {
+            Orientation::Horizontal => paned.width(),
+            Orientation::Vertical => paned.height(),
             _ => return glib::ControlFlow::Break,
         };
-        if mid > 0 {
-            paned.set_position(mid);
+        if size > 0 {
+            paned.set_position((f64::from(size) * ratio).round() as i32);
             return glib::ControlFlow::Break;
         }
         let n = attempts.get();

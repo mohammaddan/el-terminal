@@ -9,6 +9,7 @@ mod llm;
 mod osc52;
 mod pty_bridge;
 mod search_bar;
+mod session;
 mod settings;
 mod settings_ui;
 mod tab_bar;

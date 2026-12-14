@@ -126,6 +126,17 @@ pub fn open_settings_dialog(
     hint.set_xalign(0.0);
     content.append(&hint);
 
+    // Startup
+    content.append(&section_label("Startup"));
+
+    let restore_check = CheckButton::with_label("Restore tabs and splits from last session");
+    restore_check.set_active(current.restore_session);
+    restore_check.set_tooltip_text(Some(
+        "Reopen the last window's tabs, splits and folders when El-Terminal starts. Only the first window restores; windows opened with --command or --working-directory start fresh.",
+    ));
+    restore_check.add_css_class("settings-check");
+    content.append(&restore_check);
+
     // Clipboard
     content.append(&section_label("Clipboard"));
 
@@ -229,6 +240,8 @@ pub fn open_settings_dialog(
         #[strong]
         osc52_dropdown,
         #[strong]
+        restore_check,
+        #[strong]
         previous,
         #[strong]
         committed,
@@ -250,6 +263,7 @@ pub fn open_settings_dialog(
             settings.llm_model = model_entry.text().to_string();
             settings.ask_prefix = prefix_entry.text().to_string();
             settings.ask_share_terminal_context = share_ctx.is_active();
+            settings.restore_session = restore_check.is_active();
             settings.clipboard_write = ClipboardWrite::ALL
                 .get(osc52_dropdown.selected() as usize)
                 .copied()
