@@ -257,27 +257,37 @@ fn install_copy_handlers(terminal: &Terminal) {
         snapshot_selection(terminal);
     });
 
+    // These controllers live on the terminal, so they hold it weakly: a strong
+    // ref would form a cycle that keeps the widget, and its shell, alive after
+    // the pane is closed (`destroy` would never run).
+    //
     // Widget-relative coordinates. Deny the click so VTE (or the child, when it
     // has mouse tracking) still receives the press.
     let click = GestureClick::new();
     click.set_button(gtk4::gdk::BUTTON_PRIMARY as u32);
     click.set_propagation_phase(PropagationPhase::Capture);
-    let terminal_press = terminal.clone();
+    let weak = terminal.downgrade();
     click.connect_pressed(move |gesture, _n, x, y| {
-        begin_drag(&terminal_press, x, y);
+        if let Some(terminal) = weak.upgrade() {
+            begin_drag(&terminal, x, y);
+        }
         gesture.set_state(EventSequenceState::Denied);
     });
-    let terminal_release = terminal.clone();
+    let weak = terminal.downgrade();
     click.connect_released(move |_gesture, _n, x, y| {
-        end_drag(&terminal_release, x, y);
+        if let Some(terminal) = weak.upgrade() {
+            end_drag(&terminal, x, y);
+        }
     });
     terminal.add_controller(click);
 
     let motion = EventControllerMotion::new();
     motion.set_propagation_phase(PropagationPhase::Capture);
-    let terminal_motion = terminal.clone();
+    let weak = terminal.downgrade();
     motion.connect_motion(move |_controller, x, y| {
-        note_drag_motion(&terminal_motion, x, y);
+        if let Some(terminal) = weak.upgrade() {
+            note_drag_motion(&terminal, x, y);
+        }
     });
     terminal.add_controller(motion);
 
@@ -285,12 +295,14 @@ fn install_copy_handlers(terminal: &Terminal) {
     // using the last widget-relative point recorded above.
     let release = EventControllerLegacy::new();
     release.set_propagation_phase(PropagationPhase::Capture);
-    let terminal_legacy = terminal.clone();
+    let weak = terminal.downgrade();
     release.connect_event(move |_controller, event| {
         if event.event_type() == EventType::ButtonRelease {
             if let Some(button) = event.downcast_ref::<ButtonEvent>() {
                 if button.button() == gtk4::gdk::BUTTON_PRIMARY as u32 {
-                    end_drag_at_last_point(&terminal_legacy);
+                    if let Some(terminal) = weak.upgrade() {
+                        end_drag_at_last_point(&terminal);
+                    }
                 }
             }
         }

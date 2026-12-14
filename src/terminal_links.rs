@@ -52,10 +52,12 @@ pub fn setup(terminal: &Terminal, link_color: &str) {
 pub fn wire_clicks(terminal: &Terminal, window: &ApplicationWindow) {
     let click = GestureClick::new();
     click.set_button(0); // all buttons
+    // Weak: the gesture lives on the terminal, so a strong ref would keep the
+    // terminal (and its shell) alive after its pane is closed.
     click.connect_pressed(glib::clone!(
-        #[strong]
+        #[weak]
         terminal,
-        #[strong]
+        #[weak]
         window,
         move |gesture, _n_press, x, y| {
             let button = gesture.current_button();

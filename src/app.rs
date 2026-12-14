@@ -915,7 +915,7 @@ fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Term
         clone!(
             #[strong]
             state,
-            #[strong]
+            #[weak]
             terminal,
             move || focus_pane_terminal(&state, &terminal)
         ),
@@ -1010,8 +1010,10 @@ fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Term
     ask_keys.connect_key_pressed(clone!(
         #[strong]
         state,
-        #[strong]
+        #[weak]
         terminal,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _code, _mods| {
             if key != Key::Return && key != Key::KP_Enter {
                 return glib::Propagation::Proceed;
