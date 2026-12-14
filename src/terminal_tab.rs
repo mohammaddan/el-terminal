@@ -87,9 +87,13 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
     };
     let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
 
+    // Respawning on the same widget: hang up the previous shell first, or its
+    // bridge keeps it alive in the background.
+    stop_bridge(terminal);
+
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let weak = terminal.downgrade();
-    glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+    let timer = glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
         let Some(term) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
@@ -100,7 +104,7 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
         }
         glib::ControlFlow::Continue
     });
-    if crate::pty_bridge::spawn(
+    match crate::pty_bridge::spawn(
         terminal,
         &shell,
         cwd.as_deref(),
@@ -108,10 +112,18 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
         move |text| {
             let _ = tx.send(text);
         },
-    )
-    .is_ok()
-    {
-        return;
+    ) {
+        Ok(handle) => {
+            BRIDGES.with(|map| {
+                map.borrow_mut()
+                    .insert(terminal_key(terminal), (handle, timer));
+            });
+            return;
+        }
+        Err(err) => {
+            eprintln!("pty bridge unavailable, falling back to VTE spawn: {err}");
+            timer.remove();
+        }
     }
 
     // spawn_async already watches the child and emits `child-exited`; do not
@@ -162,19 +174,20 @@ pub fn feed_output(terminal: &Terminal, text: &str) {
 }
 
 pub fn select_all(terminal: &Terminal) {
-    // Select-all should not dump the scrollback onto the clipboard by itself.
-    with_copy_state(terminal, |state| state.skip_autocopy = true);
     terminal.select_all();
-    with_copy_state(terminal, |state| state.skip_autocopy = false);
 }
 
 /// Pixels of movement before a press counts as a text drag.
 const DRAG_THRESHOLD_PX: f64 = 8.0;
 
+/// How long a remembered selection stays copyable after its highlight is gone.
+const RECALL_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Default)]
 struct CopyState {
-    last_text: Option<String>,
-    skip_autocopy: bool,
+    /// Text the user last selected, kept so Copy still works after a live app
+    /// redraw wipes the highlight. Never written to the clipboard by itself.
+    last_text: Option<(String, std::time::Instant)>,
     drag: Option<Drag>,
 }
 
@@ -201,6 +214,16 @@ struct TextSpan {
 
 thread_local! {
     static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
+    static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, glib::SourceId)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn stop_bridge(terminal: &Terminal) {
+    let old = BRIDGES.with(|map| map.borrow_mut().remove(&terminal_key(terminal)));
+    if let Some((handle, timer)) = old {
+        handle.stop();
+        timer.remove();
+    }
 }
 
 fn terminal_key(terminal: &Terminal) -> usize {
@@ -226,8 +249,9 @@ fn forget_copy_state(terminal: &Terminal) {
 /// VTE pauses the PTY while the pointer is down, then applies the queued
 /// output on release. That output clears the highlight before Ctrl+Shift+C
 /// can run, and apps that turn on mouse tracking never create a VTE selection
-/// unless Shift is held. Snapshot the text as soon as a selection exists, and
-/// also copy a plain drag from the cells under the pointer.
+/// unless Shift is held. Remember the text as soon as a selection exists, and
+/// also remember a plain drag from the cells under the pointer, so an explicit
+/// Copy shortly afterwards can still put it on the clipboard.
 fn install_copy_handlers(terminal: &Terminal) {
     terminal.connect_selection_changed(|terminal| {
         snapshot_selection(terminal);
@@ -274,8 +298,10 @@ fn install_copy_handlers(terminal: &Terminal) {
     });
     terminal.add_controller(release);
 
-    let terminal_for_destroy = terminal.clone();
-    terminal.connect_destroy(move |_| forget_copy_state(&terminal_for_destroy));
+    terminal.connect_destroy(|terminal| {
+        forget_copy_state(terminal);
+        stop_bridge(terminal);
+    });
 }
 
 fn begin_drag(terminal: &Terminal, x: f64, y: f64) {
@@ -333,23 +359,26 @@ fn end_drag(terminal: &Terminal, x: f64, y: f64) {
     }
     // Shift+drag (and a normal shell drag) makes VTE change the selection;
     // selection-changed snapshots that text. A drag that leaves the selection
-    // untouched was delivered to the child, so copy the cells under the pointer.
+    // untouched was delivered to the child, so remember the cells under the
+    // pointer. Only an explicit Copy puts them on the clipboard: the child may
+    // have used the drag for something else (a tmux pane resize, a scrollbar).
     if current_selection(terminal) != drag.selection_at_press {
         return;
     }
     let (col, row) = cell_at(terminal, x, y);
-    copy_span(terminal, span_between(drag.col, drag.row, col, row));
+    remember_span(terminal, span_between(drag.col, drag.row, col, row));
 }
 
 fn snapshot_selection(terminal: &Terminal) {
-    let Some(text) = current_selection(terminal) else {
-        return;
-    };
-    let skip = with_copy_state(terminal, |state| state.skip_autocopy);
-    with_copy_state(terminal, |state| state.last_text = Some(text.clone()));
-    if !skip {
-        set_clipboard_text(terminal, &text);
+    if let Some(text) = current_selection(terminal) {
+        remember_text(terminal, text);
     }
+}
+
+fn remember_text(terminal: &Terminal, text: String) {
+    with_copy_state(terminal, |state| {
+        state.last_text = Some((text, std::time::Instant::now()));
+    });
 }
 
 fn current_selection(terminal: &Terminal) -> Option<String> {
@@ -365,12 +394,16 @@ fn current_selection(terminal: &Terminal) -> Option<String> {
 }
 
 fn publish_clipboard(terminal: &Terminal, text: &str) {
-    with_copy_state(terminal, |state| state.last_text = Some(text.to_string()));
     set_clipboard_text(terminal, text);
 }
 
+/// The remembered selection, if it is recent. Taken, so a later Copy with
+/// nothing selected cannot paste stale text over the user's clipboard.
 fn recall_clipboard(terminal: &Terminal) -> Option<String> {
-    with_copy_state(terminal, |state| state.last_text.clone())
+    with_copy_state(terminal, |state| {
+        let (text, at) = state.last_text.take()?;
+        (at.elapsed() <= RECALL_WINDOW).then_some(text)
+    })
 }
 
 fn set_clipboard_text(terminal: &Terminal, text: &str) {
@@ -385,7 +418,7 @@ fn set_clipboard_text(terminal: &Terminal, text: &str) {
     });
 }
 
-fn copy_span(terminal: &Terminal, span: TextSpan) {
+fn remember_span(terminal: &Terminal, span: TextSpan) {
     // text_range_format wants absolute ring rows. The scrollbar's lower bound is
     // always 0 and does not reveal that origin, so read the visible screen
     // (already clipped to the rows on display) and index it by viewport row.
@@ -398,7 +431,7 @@ fn copy_span(terminal: &Terminal, span: TextSpan) {
     if text.is_empty() {
         return;
     }
-    publish_clipboard(terminal, &text);
+    remember_text(terminal, text);
 }
 
 /// Event coordinates are in VTE's content box (CSS padding is outside it on GTK4).
@@ -413,33 +446,63 @@ fn cell_at(terminal: &Terminal, x: f64, y: f64) -> (i64, i64) {
     (col.clamp(0, cols - 1), row.clamp(0, rows - 1))
 }
 
+/// Terminal cells taken by `ch`, following the locale's `wcwidth` like VTE.
+fn cell_width(ch: char) -> usize {
+    extern "C" {
+        fn wcwidth(c: libc::wchar_t) -> libc::c_int;
+    }
+    let w = unsafe { wcwidth(ch as libc::wchar_t) };
+    if w < 0 {
+        1
+    } else {
+        w as usize
+    }
+}
+
 /// Split VTE's visible-text dump into one string per on-screen row.
 ///
-/// Soft-wrapped rows are a single line longer than `columns` with no newline.
+/// Soft-wrapped rows are a single line wider than `columns` with no newline.
+/// Widths are counted in cells, so a double-width character that does not fit
+/// at the end of a row starts the next one, as VTE draws it.
 /// The dump ends with a newline after the last row; that is not an extra row.
 fn visual_rows(text: &str, columns: usize) -> Vec<String> {
+    visual_rows_with(text, columns, cell_width)
+}
+
+fn visual_rows_with(text: &str, columns: usize, width: impl Fn(char) -> usize) -> Vec<String> {
     let mut logical: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
         logical.pop();
     }
     let mut rows = Vec::new();
     for line in logical {
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() || columns == 0 {
+        if line.is_empty() || columns == 0 {
             rows.push(line.to_string());
             continue;
         }
-        let mut i = 0;
-        while i < chars.len() {
-            let end = (i + columns).min(chars.len());
-            rows.push(chars[i..end].iter().collect());
-            i = end;
+        let mut row = String::new();
+        let mut used = 0;
+        for ch in line.chars() {
+            let w = width(ch);
+            if used > 0 && used + w > columns {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(ch);
+            used += w;
         }
+        rows.push(row);
     }
     rows
 }
 
 fn extract_span(rows: &[String], span: &TextSpan) -> String {
+    extract_span_with(rows, span, cell_width)
+}
+
+/// `span` columns are cells; characters are kept when their first cell is in
+/// range, and zero-width marks follow the character they attach to.
+fn extract_span_with(rows: &[String], span: &TextSpan, width: impl Fn(char) -> usize) -> String {
     if rows.is_empty() || span.start_row > span.end_row {
         return String::new();
     }
@@ -447,10 +510,24 @@ fn extract_span(rows: &[String], span: &TextSpan) -> String {
     let start_row = span.start_row.clamp(0, last) as usize;
     let end_row = span.end_row.clamp(0, last) as usize;
     let slice = |row: usize, from: i64, to: i64| -> String {
-        let chars: Vec<char> = rows[row].chars().collect();
-        let from = from.clamp(0, chars.len() as i64) as usize;
-        let to = to.clamp(from as i64, chars.len() as i64) as usize;
-        chars[from..to].iter().collect()
+        let mut out = String::new();
+        let mut cell = 0i64;
+        let mut kept_prev = false;
+        for ch in rows[row].chars() {
+            let w = width(ch) as i64;
+            if w == 0 {
+                if kept_prev {
+                    out.push(ch);
+                }
+                continue;
+            }
+            kept_prev = cell >= from && cell < to;
+            if kept_prev {
+                out.push(ch);
+            }
+            cell += w;
+        }
+        out
     };
     if start_row == end_row {
         return slice(start_row, span.start_col, span.end_col);
@@ -496,7 +573,44 @@ pub fn title_from_terminal(terminal: &Terminal) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_span, span_between, visual_rows, TextSpan};
+    use super::{
+        extract_span, extract_span_with, span_between, visual_rows, visual_rows_with, TextSpan,
+    };
+
+    /// Locale-independent widths for tests: CJK ideographs are 2 cells,
+    /// U+0301 (combining acute) is 0.
+    fn test_width(ch: char) -> usize {
+        match ch {
+            '\u{0301}' => 0,
+            '\u{4e00}'..='\u{9fff}' => 2,
+            _ => 1,
+        }
+    }
+
+    #[test]
+    fn wide_chars_take_two_cells_when_slicing() {
+        let rows = visual_rows_with("\u{65e5}\u{672c}\u{8a9e} hello\n", 80, test_width);
+        // Cells: 日=0-1 本=2-3 語=4-5 space=6 hello=7-11.
+        let span = span_between(7, 0, 11, 0);
+        assert_eq!(extract_span_with(&rows, &span, test_width), "hello");
+        let span = span_between(2, 0, 3, 0);
+        assert_eq!(extract_span_with(&rows, &span, test_width), "\u{672c}");
+    }
+
+    #[test]
+    fn wide_chars_wrap_by_cell_width() {
+        let rows = visual_rows_with("ab\u{65e5}\u{672c}", 4, test_width);
+        assert_eq!(rows, ["ab\u{65e5}", "\u{672c}"]);
+        let rows = visual_rows_with("abc\u{65e5}", 4, test_width);
+        assert_eq!(rows, ["abc", "\u{65e5}"]);
+    }
+
+    #[test]
+    fn combining_marks_follow_their_base() {
+        let rows = visual_rows_with("xe\u{0301}y\n", 80, test_width);
+        let span = span_between(1, 0, 1, 0);
+        assert_eq!(extract_span_with(&rows, &span, test_width), "e\u{0301}");
+    }
 
     #[test]
     fn span_between_orders_endpoints_and_includes_the_last_cell() {

@@ -10,6 +10,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use vte4::prelude::*;
 use vte4::{Pty, PtyFlags, Terminal};
@@ -17,13 +18,38 @@ use vte4::{Pty, PtyFlags, Terminal};
 const READ_CHUNK: usize = 8192;
 const MAX_QUEUE: usize = 4 * 1024 * 1024;
 
+extern "C" {
+    fn vte_get_major_version() -> u32;
+    fn vte_get_minor_version() -> u32;
+    fn vte_get_micro_version() -> u32;
+}
+
+/// Same encoding VTE uses for `VTE_VERSION` (e.g. 0.76.0 -> 7600).
+fn vte_version() -> u32 {
+    unsafe {
+        vte_get_major_version() * 10000 + vte_get_minor_version() * 100 + vte_get_micro_version()
+    }
+}
+
+/// Stops the bridge thread. Dropping the bridge closes the shell's PTY master,
+/// which hangs up the shell.
+pub struct BridgeHandle {
+    wake: Arc<OwnedFd>,
+}
+
+impl BridgeHandle {
+    pub fn stop(&self) {
+        let _ = write_all_fd(self.wake.as_raw_fd(), &[1]);
+    }
+}
+
 pub fn spawn(
     terminal: &Terminal,
     shell: &str,
     cwd: Option<&str>,
     command: Option<&str>,
     on_clipboard: impl Fn(String) + Send + 'static,
-) -> Result<(), String> {
+) -> Result<BridgeHandle, String> {
     let vte_pty = Pty::new_sync(PtyFlags::DEFAULT, None::<&gio::Cancellable>)
         .map_err(|err| err.to_string())?;
     let vte_master = dup_fd(vte_pty.fd().as_raw_fd())?;
@@ -36,6 +62,12 @@ pub fn spawn(
     set_nonblock(vte_slave.as_raw_fd())?;
     set_nonblock(vte_master.as_raw_fd())?;
 
+    // Everything that can fail is done before the child exists, so an error
+    // never leaves an orphan shell behind a fallback spawn.
+    let (wake_r, wake_w) = os_pipe()?;
+    set_nonblock(wake_r.as_raw_fd())?;
+    let wake_w = Arc::new(wake_w);
+
     let child = spawn_child(shell, cwd, command, shell_slave)?;
     let pid = child.id();
     // VTE reaps the child via watch_child. Forget our handle so we don't wait twice.
@@ -44,10 +76,9 @@ pub fn spawn(
     terminal.set_pty(Some(&vte_pty));
     terminal.watch_child(glib::Pid(pid as i32));
 
-    let (wake_r, wake_w) = os_pipe()?;
-    set_nonblock(wake_r.as_raw_fd())?;
+    let wake_destroy = wake_w.clone();
     terminal.connect_destroy(move |_| {
-        let _ = write_all_fd(wake_w.as_raw_fd(), &[1]);
+        let _ = write_all_fd(wake_destroy.as_raw_fd(), &[1]);
     });
 
     thread::Builder::new()
@@ -57,7 +88,7 @@ pub fn spawn(
         })
         .expect("pty bridge thread");
 
-    Ok(())
+    Ok(BridgeHandle { wake: wake_w })
 }
 
 fn run_bridge(
@@ -219,7 +250,9 @@ fn spawn_child(
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .env("TERM", "xterm-256color")
-        .env("COLORTERM", "truecolor");
+        .env("COLORTERM", "truecolor")
+        // vte.sh only installs its OSC 7 (cwd) prompt hook when this is set.
+        .env("VTE_VERSION", vte_version().to_string());
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
