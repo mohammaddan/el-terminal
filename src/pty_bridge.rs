@@ -103,8 +103,15 @@ fn run_bridge(
     let mut osc = Osc52Sniffer::default();
     let mut last_winsize = (0u16, 0u16);
     let mut scratch = [0u8; READ_CHUNK];
+    // Set once the shell side reports EOF/EIO/HUP. The bridge then stops
+    // reading from it but keeps running until everything already read has
+    // been handed to VTE, so a command's last output is not lost.
+    let mut shell_done = false;
 
     loop {
+        if shell_done && to_vte.is_empty() {
+            break;
+        }
         sync_winsize(
             vte_master.as_raw_fd(),
             shell_master.as_raw_fd(),
@@ -113,7 +120,8 @@ fn run_bridge(
 
         let mut fds = [
             libc::pollfd {
-                fd: shell_master.as_raw_fd(),
+                // poll() ignores negative fds, which stops HUP busy-looping.
+                fd: if shell_done { -1 } else { shell_master.as_raw_fd() },
                 events: libc::POLLIN
                     | if to_shell.is_empty() {
                         0
@@ -153,13 +161,14 @@ fn run_bridge(
             break;
         }
 
-        if fds[0].revents & libc::POLLIN != 0 {
+        // HUP/ERR can arrive with data still buffered; read it all, and treat
+        // EOF or an error (EIO once the shell has exited) as the end.
+        let shell_events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+        if fds[0].revents & libc::POLLNVAL != 0 {
+            shell_done = true;
+        } else if fds[0].revents & shell_events != 0 && to_vte.len() < MAX_QUEUE {
             match read_fd(shell_master.as_raw_fd(), &mut scratch) {
-                Ok(0) => {
-                    if to_vte.is_empty() {
-                        break;
-                    }
-                }
+                Ok(0) => shell_done = true,
                 Ok(n) => {
                     for text in osc.push(&scratch[..n]) {
                         on_clipboard(text);
@@ -168,7 +177,7 @@ fn run_bridge(
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
+                Err(_) => shell_done = true,
             }
         }
         if fds[1].revents & libc::POLLIN != 0 {
@@ -188,13 +197,12 @@ fn run_bridge(
         }
         if fds[0].revents & libc::POLLOUT != 0 {
             if !drain(&mut to_shell, shell_master.as_raw_fd()) {
-                break;
+                shell_done = true;
             }
         }
-
-        let shell_hup = fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
-        if shell_hup && to_vte.is_empty() {
-            break;
+        if shell_done {
+            // Nothing can reach the shell any more.
+            to_shell.clear();
         }
     }
 }
@@ -388,4 +396,41 @@ fn write_all_fd(fd: i32, buf: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Output the shell wrote just before exiting must reach VTE. The shell
+    /// has already exited when the bridge starts, so its first read returns
+    /// the data and the next one returns EIO, with the data not yet written
+    /// to VTE: the old loop dropped it there.
+    #[test]
+    fn output_written_just_before_exit_reaches_vte() {
+        let (vte_master, vte_slave) = open_pty_pair().unwrap();
+        set_raw(vte_slave.as_raw_fd()).unwrap();
+        set_nonblock(vte_slave.as_raw_fd()).unwrap();
+        let reader = dup_fd(vte_master.as_raw_fd()).unwrap();
+
+        let (shell_master, shell_slave) = open_pty_pair().unwrap();
+        set_nonblock(shell_master.as_raw_fd()).unwrap();
+        let mut child = spawn_child("/bin/sh", None, Some("printf last-words"), shell_slave).unwrap();
+        child.wait().unwrap();
+
+        let (wake_r, _wake_w) = os_pipe().unwrap();
+        let bridge = thread::spawn(move || {
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, |_| {});
+        });
+        bridge.join().unwrap();
+
+        // The bridge has exited; whatever it handed to VTE is buffered here.
+        set_nonblock(reader.as_raw_fd()).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = read_fd(reader.as_raw_fd(), &mut buf) {
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(String::from_utf8_lossy(&out), "last-words");
+    }
 }
