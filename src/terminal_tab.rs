@@ -1,4 +1,4 @@
-use crate::settings::{AppSettings, ThemeStyle};
+use crate::settings::{AppSettings, ClipboardWrite, ThemeStyle};
 use crate::terminal_links;
 use gtk4::gdk::prelude::DisplayExt;
 use gtk4::gdk::{ButtonEvent, EventType, RGBA};
@@ -10,7 +10,7 @@ use gtk4::{
     PropagationPhase,
 };
 use pango::FontDescription;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
 use vte4::prelude::*;
@@ -90,6 +90,11 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
     // Respawning on the same widget: hang up the previous shell first, or its
     // bridge keeps it alive in the background.
     stop_bridge(terminal);
+    // "Always allow in this tab" was granted to the program that just went away.
+    with_copy_state(terminal, |state| {
+        state.osc52_allowed = false;
+        state.osc52_pending = None;
+    });
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let weak = terminal.downgrade();
@@ -99,7 +104,7 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
         };
         while let Ok(text) = rx.try_recv() {
             if !text.is_empty() {
-                publish_clipboard(&term, &text);
+                offer_program_clipboard(&term, text);
             }
         }
         glib::ControlFlow::Continue
@@ -189,6 +194,11 @@ struct CopyState {
     /// redraw wipes the highlight. Never written to the clipboard by itself.
     last_text: Option<(String, std::time::Instant)>,
     drag: Option<Drag>,
+    /// The user chose "Always allow in this tab" for OSC 52 clipboard writes.
+    osc52_allowed: bool,
+    /// Latest OSC 52 text waiting on an open prompt. Newer writes replace it,
+    /// so a chatty program shows one prompt, not a stack of them.
+    osc52_pending: Option<String>,
 }
 
 struct Drag {
@@ -213,6 +223,7 @@ struct TextSpan {
 }
 
 thread_local! {
+    static CLIPBOARD_POLICY: Cell<ClipboardWrite> = Cell::new(ClipboardWrite::Ask);
     static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
     static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, glib::SourceId)>> =
         RefCell::new(HashMap::new());
@@ -405,6 +416,85 @@ fn current_selection(terminal: &Terminal) -> Option<String> {
     }
 }
 
+/// Apply the user's OSC 52 setting to every terminal from now on.
+pub fn set_clipboard_policy(policy: ClipboardWrite) {
+    CLIPBOARD_POLICY.with(|p| p.set(policy));
+}
+
+/// Longest preview of program clipboard text shown in the prompt.
+const OSC52_PREVIEW_CHARS: usize = 300;
+
+/// A program sent OSC 52 to set the clipboard. Follow the user's setting.
+fn offer_program_clipboard(terminal: &Terminal, text: String) {
+    match CLIPBOARD_POLICY.with(Cell::get) {
+        ClipboardWrite::Deny => {}
+        ClipboardWrite::Allow => publish_clipboard(terminal, &text),
+        ClipboardWrite::Ask => {
+            let (allowed, prompt_open) = with_copy_state(terminal, |state| {
+                if state.osc52_allowed {
+                    return (true, false);
+                }
+                let open = state.osc52_pending.is_some();
+                state.osc52_pending = Some(text.clone());
+                (false, open)
+            });
+            if allowed {
+                publish_clipboard(terminal, &text);
+            } else if !prompt_open {
+                prompt_program_clipboard(terminal);
+            }
+        }
+    }
+}
+
+fn prompt_program_clipboard(terminal: &Terminal) {
+    let Some(text) = with_copy_state(terminal, |state| state.osc52_pending.clone()) else {
+        return;
+    };
+    let window = terminal.root().and_downcast::<gtk4::Window>();
+    let dialog = gtk4::AlertDialog::builder()
+        .message("Allow a program to copy to the clipboard?")
+        .detail(osc52_prompt_detail(&title_from_terminal(terminal), &text))
+        .buttons(["Deny", "Allow Once", "Always Allow in This Tab"])
+        .cancel_button(0)
+        .default_button(1)
+        .modal(true)
+        .build();
+    let weak = terminal.downgrade();
+    dialog.choose(window.as_ref(), None::<&gio::Cancellable>, move |choice| {
+        let Some(terminal) = weak.upgrade() else {
+            return;
+        };
+        let choice = choice.unwrap_or(0);
+        let text = with_copy_state(&terminal, |state| {
+            if choice == 2 {
+                state.osc52_allowed = true;
+            }
+            state.osc52_pending.take()
+        });
+        // The text that arrived last while the prompt was open wins.
+        if choice != 0 {
+            if let Some(text) = text {
+                publish_clipboard(&terminal, &text);
+            }
+        }
+    });
+}
+
+/// Body of the OSC 52 prompt: where the request came from and what it holds.
+fn osc52_prompt_detail(tab_title: &str, text: &str) -> String {
+    let count = text.chars().count();
+    let mut preview: String = text.chars().take(OSC52_PREVIEW_CHARS).collect();
+    if count > OSC52_PREVIEW_CHARS {
+        preview.push('…');
+    }
+    let noun = if count == 1 { "character" } else { "characters" };
+    format!(
+        "A program in “{tab_title}” wants to put {count} {noun} on your clipboard:\n\n{preview}\n\n\
+         You can change this in Settings → Clipboard."
+    )
+}
+
 fn publish_clipboard(terminal: &Terminal, text: &str) {
     set_clipboard_text(terminal, text);
 }
@@ -586,8 +676,27 @@ pub fn title_from_terminal(terminal: &Terminal) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_span, extract_span_with, span_between, visual_rows, visual_rows_with, TextSpan,
+        extract_span, extract_span_with, osc52_prompt_detail, span_between, visual_rows,
+        visual_rows_with, TextSpan,
     };
+
+    #[test]
+    fn osc52_prompt_shows_source_count_and_preview() {
+        let detail = osc52_prompt_detail("~/src", "hello");
+        assert!(detail.contains("“~/src”"));
+        assert!(detail.contains("5 characters"));
+        assert!(detail.contains("hello"));
+        assert!(!detail.contains('…'));
+    }
+
+    #[test]
+    fn osc52_prompt_truncates_long_text() {
+        let long = "x".repeat(1000);
+        let detail = osc52_prompt_detail("tab", &long);
+        assert!(detail.contains("1000 characters"));
+        assert!(detail.contains(&format!("{}…", "x".repeat(300))));
+        assert!(!detail.contains(&"x".repeat(301)));
+    }
 
     /// Locale-independent widths for tests: CJK ideographs are 2 cells,
     /// U+0301 (combining acute) is 0.

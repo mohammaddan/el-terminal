@@ -1,5 +1,5 @@
 use crate::settings::{
-    default_theme_id, theme_ids, theme_labels, AppSettings, FONT_SIZE_MAX, FONT_SIZE_MIN,
+    default_theme_id, theme_ids, theme_labels, AppSettings, ClipboardWrite, FONT_SIZE_MAX, FONT_SIZE_MIN,
 };
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
@@ -126,6 +126,32 @@ pub fn open_settings_dialog(
     hint.set_xalign(0.0);
     content.append(&hint);
 
+    // Clipboard
+    content.append(&section_label("Clipboard"));
+
+    let osc52_row = labeled_row("Programs copying");
+    let osc52_labels: Vec<&str> = ClipboardWrite::ALL.iter().map(|c| c.label()).collect();
+    let osc52_dropdown = DropDown::from_strings(&osc52_labels);
+    let osc52_index = ClipboardWrite::ALL
+        .iter()
+        .position(|c| *c == current.clipboard_write)
+        .unwrap_or(0);
+    osc52_dropdown.set_selected(osc52_index as u32);
+    osc52_dropdown.set_hexpand(true);
+    osc52_dropdown.set_tooltip_text(Some(
+        "Programs can ask the terminal to set your clipboard (OSC 52), e.g. Codex, vim, or tmux over SSH. Any output can contain this request, so asking first is safest.",
+    ));
+    osc52_row.append(&osc52_dropdown);
+    content.append(&osc52_row);
+
+    let osc52_hint = Label::new(Some(
+        "Applies when a program sets the clipboard itself. Your own Copy (Ctrl+Shift+C) is never blocked.",
+    ));
+    osc52_hint.add_css_class("settings-hint");
+    osc52_hint.set_wrap(true);
+    osc52_hint.set_xalign(0.0);
+    content.append(&osc52_hint);
+
     // Buttons
     let buttons = GtkBox::new(Orientation::Horizontal, 8);
     buttons.set_halign(Align::End);
@@ -201,6 +227,8 @@ pub fn open_settings_dialog(
         #[strong]
         share_ctx,
         #[strong]
+        osc52_dropdown,
+        #[strong]
         previous,
         #[strong]
         committed,
@@ -222,6 +250,10 @@ pub fn open_settings_dialog(
             settings.llm_model = model_entry.text().to_string();
             settings.ask_prefix = prefix_entry.text().to_string();
             settings.ask_share_terminal_context = share_ctx.is_active();
+            settings.clipboard_write = ClipboardWrite::ALL
+                .get(osc52_dropdown.selected() as usize)
+                .copied()
+                .unwrap_or_default();
             settings.normalize();
             committed.set(true);
             on_save(settings);

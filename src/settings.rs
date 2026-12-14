@@ -300,6 +300,32 @@ pub fn user_themes_dir() -> PathBuf {
         .join("themes")
 }
 
+/// What to do when a program in the terminal asks to set the clipboard
+/// (OSC 52). Any output can carry this request (`cat` of a file, a remote
+/// host over SSH), so the default asks first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipboardWrite {
+    #[default]
+    Ask,
+    Allow,
+    Deny,
+}
+
+impl ClipboardWrite {
+    /// Order shown in the Settings dropdown.
+    pub const ALL: [ClipboardWrite; 3] =
+        [ClipboardWrite::Ask, ClipboardWrite::Allow, ClipboardWrite::Deny];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipboardWrite::Ask => "Ask each time",
+            ClipboardWrite::Allow => "Always allow",
+            ClipboardWrite::Deny => "Never allow",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: String,
@@ -314,6 +340,9 @@ pub struct AppSettings {
     /// When true, Ask includes cwd / recent output / session hints in the LLM request.
     #[serde(default = "default_ask_share_terminal_context")]
     pub ask_share_terminal_context: bool,
+    /// Whether programs may set the clipboard with OSC 52.
+    #[serde(default)]
+    pub clipboard_write: ClipboardWrite,
     /// Active theme style (UI + chrome + VTE). Missing on old configs → preset for `theme`.
     #[serde(default = "default_theme_style")]
     pub style: ThemeStyle,
@@ -332,6 +361,7 @@ impl Default for AppSettings {
             llm_model: "gpt-4o-mini".into(),
             ask_prefix: ASK_PREFIX_DEFAULT.into(),
             ask_share_terminal_context: false,
+            clipboard_write: ClipboardWrite::Ask,
         }
     }
 }
@@ -425,5 +455,31 @@ impl AppSettings {
         }
         let raw = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
         fs::write(&path, raw).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClipboardWrite;
+
+    #[derive(serde::Deserialize)]
+    struct Only {
+        #[serde(default)]
+        clipboard_write: ClipboardWrite,
+    }
+
+    #[test]
+    fn clipboard_write_defaults_to_ask_for_old_configs() {
+        let parsed: Only = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.clipboard_write, ClipboardWrite::Ask);
+    }
+
+    #[test]
+    fn clipboard_write_round_trips_as_lowercase() {
+        for value in ClipboardWrite::ALL {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(json, format!("\"{}\"", format!("{value:?}").to_lowercase()));
+            assert_eq!(serde_json::from_str::<ClipboardWrite>(&json).unwrap(), value);
+        }
     }
 }

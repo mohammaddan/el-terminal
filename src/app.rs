@@ -192,6 +192,7 @@ pub fn build_ui(app: &Application) {
         pending_cwd: RefCell::new(launch_opts.working_directory),
     });
     apply_theme_style(&state);
+    terminal_tab::set_clipboard_policy(state.settings.borrow().clipboard_write);
 
     let search_bar = {
         let weak = Rc::downgrade(&state);
@@ -807,6 +808,7 @@ fn apply_theme_style(state: &AppState) {
 fn apply_settings_to_all(state: &AppState) {
     apply_theme_style(state);
     let settings = state.settings.borrow().clone();
+    terminal_tab::set_clipboard_policy(settings.clipboard_write);
     let tabs = state.tabs.borrow();
     for tab in tabs.iter() {
         for pane in &tab.panes {
