@@ -31,15 +31,26 @@ fn vte_version() -> u32 {
     }
 }
 
-/// Stops the bridge thread. Dropping the bridge closes the shell's PTY master,
-/// which hangs up the shell.
+/// Bytes written to the bridge's wake pipe.
+const WAKE_STOP: u8 = 1;
+const WAKE_RESIZE: u8 = 2;
+
+/// Controls a running bridge thread.
 pub struct BridgeHandle {
     wake: Arc<OwnedFd>,
 }
 
 impl BridgeHandle {
+    /// Stop the thread. Dropping the bridge closes the shell's PTY master,
+    /// which hangs up the shell.
     pub fn stop(&self) {
-        let _ = write_all_fd(self.wake.as_raw_fd(), &[1]);
+        let _ = write_all_fd(self.wake.as_raw_fd(), &[WAKE_STOP]);
+    }
+
+    /// VTE just resized its PTY: copy the new size to the shell now, instead
+    /// of on the bridge's next periodic check.
+    pub fn sync_size(&self) {
+        let _ = write_all_fd(self.wake.as_raw_fd(), &[WAKE_RESIZE]);
     }
 }
 
@@ -78,7 +89,7 @@ pub fn spawn(
 
     let wake_destroy = wake_w.clone();
     terminal.connect_destroy(move |_| {
-        let _ = write_all_fd(wake_destroy.as_raw_fd(), &[1]);
+        let _ = write_all_fd(wake_destroy.as_raw_fd(), &[WAKE_STOP]);
     });
 
     thread::Builder::new()
@@ -158,7 +169,15 @@ fn run_bridge(
         }
 
         if fds[2].revents != 0 {
-            break;
+            if wake_requests_stop(wake_r.as_raw_fd()) {
+                break;
+            }
+            // A resize nudge: apply it now rather than after the next poll.
+            sync_winsize(
+                vte_master.as_raw_fd(),
+                shell_master.as_raw_fd(),
+                &mut last_winsize,
+            );
         }
 
         // HUP/ERR can arrive with data still buffered; read it all, and treat
@@ -203,6 +222,25 @@ fn run_bridge(
         if shell_done {
             // Nothing can reach the shell any more.
             to_shell.clear();
+        }
+    }
+}
+
+/// Read everything queued on the wake pipe. True when the bridge should stop:
+/// a stop byte, or every writer gone (EOF) or a broken pipe.
+fn wake_requests_stop(fd: i32) -> bool {
+    let mut buf = [0u8; 64];
+    loop {
+        match read_fd(fd, &mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if buf[..n].contains(&WAKE_STOP) {
+                    return true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return true,
         }
     }
 }
@@ -401,6 +439,67 @@ fn write_all_fd(fd: i32, buf: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn winsize(fd: i32) -> (u16, u16) {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) }, 0);
+        (ws.ws_row, ws.ws_col)
+    }
+
+    fn set_winsize(fd: i32, rows: u16, cols: u16) {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) }, 0);
+    }
+
+    /// A resize nudge reaches the shell's PTY well before the 200 ms poll
+    /// timeout, and a stop byte still ends the bridge afterwards.
+    #[test]
+    fn resize_nudge_applies_size_at_once_and_stop_still_works() {
+        let (vte_master, vte_slave) = open_pty_pair().unwrap();
+        set_raw(vte_slave.as_raw_fd()).unwrap();
+        set_nonblock(vte_slave.as_raw_fd()).unwrap();
+        let vte_size_fd = dup_fd(vte_master.as_raw_fd()).unwrap();
+        set_winsize(vte_size_fd.as_raw_fd(), 24, 80);
+
+        let (shell_master, _shell_slave) = open_pty_pair().unwrap();
+        set_nonblock(shell_master.as_raw_fd()).unwrap();
+        let shell_size_fd = dup_fd(shell_master.as_raw_fd()).unwrap();
+
+        let (wake_r, wake_w) = os_pipe().unwrap();
+        set_nonblock(wake_r.as_raw_fd()).unwrap();
+        let bridge = thread::spawn(move || {
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, |_| {});
+        });
+        let handle = BridgeHandle {
+            wake: Arc::new(wake_w),
+        };
+
+        let wait_for = |want: (u16, u16)| {
+            let start = std::time::Instant::now();
+            while winsize(shell_size_fd.as_raw_fd()) != want {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_millis(100),
+                    "shell PTY size not updated in time"
+                );
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        // Initial size is copied on the bridge's first pass.
+        wait_for((24, 80));
+        // Let the bridge settle into its 200 ms poll, then resize and nudge.
+        thread::sleep(std::time::Duration::from_millis(20));
+        set_winsize(vte_size_fd.as_raw_fd(), 40, 132);
+        handle.sync_size();
+        wait_for((40, 132));
+
+        handle.stop();
+        bridge.join().unwrap();
+    }
 
     /// Output the shell wrote just before exiting must reach VTE. The shell
     /// has already exited when the bridge starts, so its first read returns

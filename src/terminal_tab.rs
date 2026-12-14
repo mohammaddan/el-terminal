@@ -13,6 +13,7 @@ use pango::FontDescription;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
+use std::rc::Rc;
 use vte4::prelude::*;
 use vte4::{Format, PtyFlags, Terminal};
 
@@ -46,6 +47,7 @@ pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> Termina
     apply_font(&terminal, settings);
     apply_palette(&terminal, &settings.style);
     install_copy_handlers(&terminal);
+    install_resize_watch(&terminal);
     spawn_shell(&terminal, &spawn);
     terminal
 }
@@ -227,6 +229,56 @@ thread_local! {
     static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
     static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, glib::SourceId)>> =
         RefCell::new(HashMap::new());
+}
+
+/// Tell the terminal's bridge (if any) to copy VTE's PTY size to the shell now.
+fn sync_bridge_size(terminal: &Terminal) {
+    BRIDGES.with(|map| {
+        if let Some((handle, _)) = map.borrow().get(&terminal_key(terminal)) {
+            handle.sync_size();
+        }
+    });
+}
+
+/// Resize the shell as soon as the terminal changes size.
+///
+/// VTE resizes its own PTY during layout, but the shell sits behind the PTY
+/// bridge, which only checks the size when it wakes up (at most every 200 ms).
+/// VTE has no size-changed signal, so watch the frame clock's layout phase,
+/// which runs after every resize (window, split drag, Ask panel, font change)
+/// and not while idle, and nudge the bridge when rows or columns change.
+fn install_resize_watch(terminal: &Terminal) {
+    let watch: Rc<RefCell<Option<(gtk4::gdk::FrameClock, glib::SignalHandlerId)>>> =
+        Rc::new(RefCell::new(None));
+
+    let on_realize = watch.clone();
+    terminal.connect_realize(move |terminal| {
+        let Some(clock) = terminal.frame_clock() else {
+            return;
+        };
+        let weak = terminal.downgrade();
+        let last = Cell::new((0i64, 0i64));
+        let id = clock.connect_layout(move |_| {
+            let Some(terminal) = weak.upgrade() else {
+                return;
+            };
+            let size = (terminal.row_count(), terminal.column_count());
+            if size != last.replace(size) {
+                sync_bridge_size(&terminal);
+            }
+        });
+        if let Some((old_clock, old_id)) = on_realize.borrow_mut().replace((clock, id)) {
+            old_clock.disconnect(old_id);
+        }
+    });
+
+    // Moving a pane into a split unrealizes it; drop the handler from the old
+    // clock so handlers don't pile up.
+    terminal.connect_unrealize(move |_| {
+        if let Some((clock, id)) = watch.borrow_mut().take() {
+            clock.disconnect(id);
+        }
+    });
 }
 
 fn stop_bridge(terminal: &Terminal) {
