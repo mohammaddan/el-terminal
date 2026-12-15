@@ -17,7 +17,8 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Split panes within a tab (resizable; nestable)
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
 - Right-click context menu: Copy, Paste, Select All, Find, New Tab, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
-- Ctrl+scroll to zoom font size (persisted)
+- Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
+- Drop files or folders on a pane to paste their paths, quoted for the shell
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
 - Theme presets: Glass Dark, Nord, Solarized Dark, Light
@@ -56,7 +57,8 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Ctrl+Shift+,` | Settings |
 | `Ctrl+Shift+/` | Toggle Ask panel |
 | `Ctrl+Shift+Q` | Quit |
-| `Ctrl+scroll` | Font size zoom |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the focused pane in / out / reset |
+| `Ctrl+scroll` | Zoom the pane under the mouse |
 | `?? …` + Enter | In-shell Ask (prefix configurable) |
 
 ![Screenshot](image3.png)

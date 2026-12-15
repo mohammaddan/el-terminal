@@ -53,6 +53,7 @@ pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> (Termin
     apply_palette(&terminal, &settings.style);
     install_copy_handlers(&terminal);
     install_resize_watch(&terminal);
+    install_file_drop(&terminal);
     spawn_shell(&terminal, &spawn);
     (terminal, node.upcast())
 }
@@ -187,6 +188,94 @@ impl ScrollbarFade {
 pub fn apply_font(terminal: &Terminal, settings: &AppSettings) {
     let font = FontDescription::from_string(&settings.font_description());
     terminal.set_font(Some(&font));
+}
+
+/// Smallest and largest per-pane zoom (VTE font scale).
+const ZOOM_MIN: f64 = 0.5;
+const ZOOM_MAX: f64 = 3.0;
+/// Each zoom step changes the font scale by this factor.
+const ZOOM_STEP: f64 = 1.1;
+
+/// The font scale after `steps` zoom steps (positive zooms in) from `scale`,
+/// kept in range and snapped back to exactly 1.0 when it lands near it.
+fn zoomed_scale(scale: f64, steps: i32) -> f64 {
+    let next = (scale * ZOOM_STEP.powi(steps)).clamp(ZOOM_MIN, ZOOM_MAX);
+    if (next - 1.0).abs() < 0.02 {
+        1.0
+    } else {
+        next
+    }
+}
+
+/// Zoom one pane in (`steps` > 0) or out, leaving the font size setting and
+/// the other panes alone.
+pub fn zoom(terminal: &Terminal, steps: i32) {
+    terminal.set_font_scale(zoomed_scale(terminal.font_scale(), steps));
+}
+
+/// Undo `zoom` on one pane.
+pub fn reset_zoom(terminal: &Terminal) {
+    terminal.set_font_scale(1.0);
+}
+
+/// Quote a path for a POSIX shell: as is when it only has characters no shell
+/// treats specially, otherwise in single quotes.
+fn shell_quote(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./+,:=@%".contains(c));
+    if plain {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// The text a drop of these files pastes: their quoted paths (or URIs for
+/// files with no local path), space separated, with a trailing space so the
+/// next word can be typed straight away.
+fn dropped_files_text(files: &[gio::File]) -> String {
+    let mut text = files
+        .iter()
+        .map(|file| match file.path() {
+            Some(path) => shell_quote(&path.to_string_lossy()),
+            None => shell_quote(&file.uri()),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text
+}
+
+/// Dropping files on a pane pastes their paths, quoted for the shell; dropping
+/// text pastes the text. Both go through the normal paste path, so bracketed
+/// paste applies and nothing runs until you press Enter.
+fn install_file_drop(terminal: &Terminal) {
+    let target = gtk4::DropTarget::new(glib::Type::INVALID, gtk4::gdk::DragAction::COPY);
+    target.set_types(&[gtk4::gdk::FileList::static_type(), glib::Type::STRING]);
+    let weak = terminal.downgrade();
+    target.connect_drop(move |_, value, _, _| {
+        let Some(terminal) = weak.upgrade() else {
+            return false;
+        };
+        let text = if let Ok(list) = value.get::<gtk4::gdk::FileList>() {
+            dropped_files_text(&list.files())
+        } else if let Ok(text) = value.get::<String>() {
+            text
+        } else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        terminal.paste_text(&text);
+        terminal.grab_focus();
+        true
+    });
+    terminal.add_controller(target);
 }
 
 pub fn apply_palette(terminal: &Terminal, style: &ThemeStyle) {
@@ -895,6 +984,44 @@ pub fn title_from_terminal(terminal: &Terminal) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zoom_steps_stay_in_range_and_return_to_one() {
+        use super::{zoomed_scale, ZOOM_MAX, ZOOM_MIN};
+        let mut scale = 1.0;
+        for _ in 0..3 {
+            scale = zoomed_scale(scale, 1);
+        }
+        assert!(scale > 1.3);
+        for _ in 0..3 {
+            scale = zoomed_scale(scale, -1);
+        }
+        assert_eq!(scale, 1.0);
+        assert_eq!(zoomed_scale(1.0, 100), ZOOM_MAX);
+        assert_eq!(zoomed_scale(1.0, -100), ZOOM_MIN);
+    }
+
+    #[test]
+    fn shell_quote_leaves_plain_paths_and_quotes_the_rest() {
+        use super::shell_quote;
+        assert_eq!(shell_quote("/home/me/notes.txt"), "/home/me/notes.txt");
+        assert_eq!(shell_quote("/tmp/my file"), "'/tmp/my file'");
+        assert_eq!(shell_quote("/tmp/it's"), "'/tmp/it'\\''s'");
+        assert_eq!(shell_quote("/tmp/$HOME;rm"), "'/tmp/$HOME;rm'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn dropped_files_become_quoted_paths() {
+        use super::dropped_files_text;
+        use gtk4::gio;
+        let files = [
+            gio::File::for_path("/tmp/a b.txt"),
+            gio::File::for_path("/tmp/plain"),
+        ];
+        assert_eq!(dropped_files_text(&files), "'/tmp/a b.txt' /tmp/plain ");
+        assert_eq!(dropped_files_text(&[]), "");
+    }
+
     use super::{
         extract_span, extract_span_with, osc52_prompt_detail, span_between, visual_rows,
         visual_rows_with, TextSpan,

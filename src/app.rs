@@ -6,7 +6,7 @@ use crate::notify;
 use crate::pty_bridge::FinishedCommand;
 use crate::search_bar::SearchBar;
 use crate::session::{self, Node, Session, SplitDirection, TabLayout};
-use crate::settings::{AppSettings, FONT_SIZE_MAX, FONT_SIZE_MIN};
+use crate::settings::AppSettings;
 use crate::settings_ui;
 use crate::tab_bar;
 use crate::terminal_links;
@@ -882,6 +882,26 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
                 }
             }
 
+            // Zoom the focused pane: Ctrl+= / Ctrl++ in, Ctrl+- out, Ctrl+0 reset.
+            if ctrl && !alt {
+                let zoom = match key {
+                    Key::equal | Key::plus | Key::KP_Add => Some(1),
+                    Key::minus | Key::KP_Subtract if !shift => Some(-1),
+                    Key::_0 | Key::KP_0 if !shift => Some(0),
+                    _ => None,
+                };
+                if let Some(steps) = zoom {
+                    if let Some(term) = active_terminal(&state) {
+                        if steps == 0 {
+                            terminal_tab::reset_zoom(&term);
+                        } else {
+                            terminal_tab::zoom(&term, steps);
+                        }
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
+
             if alt && !ctrl {
                 match key {
                     Key::Left | Key::KP_Left => {
@@ -1023,28 +1043,6 @@ fn apply_settings_to_all(state: &AppState) {
             terminal_tab::apply_font(&pane.terminal, &settings);
             terminal_tab::apply_palette(&pane.terminal, &settings.style);
             terminal_links::set_link_color(&pane.terminal, &settings.style.accent_blue);
-        }
-    }
-}
-
-fn adjust_font_size(state: &AppState, delta: i32) {
-    let mut settings = state.settings.borrow_mut();
-    let next = (settings.font_size as i32 + delta).clamp(FONT_SIZE_MIN as i32, FONT_SIZE_MAX as i32)
-        as u32;
-    if next == settings.font_size {
-        return;
-    }
-    settings.font_size = next;
-    let snapshot = settings.clone();
-    drop(settings);
-    if let Err(err) = snapshot.save() {
-        eprintln!("failed to save settings: {err}");
-    }
-    *state.settings.borrow_mut() = snapshot.clone();
-    let tabs = state.tabs.borrow();
-    for tab in tabs.iter() {
-        for pane in &tab.panes {
-            terminal_tab::apply_font(&pane.terminal, &snapshot);
         }
     }
 }
@@ -1288,32 +1286,31 @@ fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Term
         });
     }
 
-    // Ctrl+scroll adjusts font size without stealing normal scrollback.
+    // Ctrl+scroll zooms this pane without stealing normal scrollback.
+    let weak_term = terminal.downgrade();
     let scroll = EventControllerScroll::new(
         EventControllerScrollFlags::VERTICAL | EventControllerScrollFlags::DISCRETE,
     );
     scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    scroll.connect_scroll(clone!(
-        #[strong]
-        state,
-        move |controller, _dx, dy| {
-            let Some(event) = controller.current_event() else {
-                return glib::Propagation::Proceed;
-            };
-            if !event.modifier_state().contains(ModifierType::CONTROL_MASK) {
-                return glib::Propagation::Proceed;
-            }
-            let delta = if dy < 0.0 {
-                1
-            } else if dy > 0.0 {
-                -1
-            } else {
-                return glib::Propagation::Proceed;
-            };
-            adjust_font_size(&state, delta);
-            glib::Propagation::Stop
+    scroll.connect_scroll(move |controller, _dx, dy| {
+        let Some(event) = controller.current_event() else {
+            return glib::Propagation::Proceed;
+        };
+        if !event.modifier_state().contains(ModifierType::CONTROL_MASK) {
+            return glib::Propagation::Proceed;
         }
-    ));
+        let delta = if dy < 0.0 {
+            1
+        } else if dy > 0.0 {
+            -1
+        } else {
+            return glib::Propagation::Proceed;
+        };
+        if let Some(term) = weak_term.upgrade() {
+            terminal_tab::zoom(&term, delta);
+        }
+        glib::Propagation::Stop
+    });
     terminal.add_controller(scroll);
 
     // In-shell Ask: type `<prefix> question` (default `??`) and press Enter.
