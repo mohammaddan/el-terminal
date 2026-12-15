@@ -1,4 +1,5 @@
-//! Desktop notifications for commands that finish while you're elsewhere.
+//! Desktop notifications for commands that finish, and bells that ring, while
+//! you're elsewhere.
 //!
 //! Talks to `org.freedesktop.Notifications` directly. GTK's own notification
 //! API expects a uniquely registered application, and El-Terminal runs one
@@ -95,6 +96,14 @@ pub fn finished_text(command: &str, duration: Duration, tab_title: &str) -> (Str
     let summary = format!("Finished: {command}");
     let body = format!("Took {} in “{tab_title}”", format_duration(duration));
     (summary, body)
+}
+
+/// Notification text for a terminal bell.
+pub fn bell_text(tab_title: &str) -> (String, String) {
+    (
+        "Terminal bell".to_string(),
+        format!("A program wants your attention in “{tab_title}”"),
+    )
 }
 
 #[cfg(test)]

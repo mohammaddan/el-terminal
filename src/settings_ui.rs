@@ -163,6 +163,14 @@ pub fn open_settings_dialog(
         move |check| notify_spin.set_sensitive(check.is_active())
     ));
 
+    let bell_check = CheckButton::with_label("Notify when a program rings the bell in another tab");
+    bell_check.set_active(current.notify_bell);
+    bell_check.set_tooltip_text(Some(
+        "Marks the tab, and sends a desktop notification when the window is in the background.",
+    ));
+    bell_check.add_css_class("settings-check");
+    content.append(&bell_check);
+
     // Clipboard
     content.append(&section_label("Clipboard"));
 
@@ -272,6 +280,8 @@ pub fn open_settings_dialog(
         #[strong]
         notify_spin,
         #[strong]
+        bell_check,
+        #[strong]
         previous,
         #[strong]
         committed,
@@ -296,6 +306,7 @@ pub fn open_settings_dialog(
             settings.restore_session = restore_check.is_active();
             settings.notify_finished_commands = notify_check.is_active();
             settings.notify_after_secs = notify_spin.value() as u32;
+            settings.notify_bell = bell_check.is_active();
             settings.clipboard_write = ClipboardWrite::ALL
                 .get(osc52_dropdown.selected() as usize)
                 .copied()

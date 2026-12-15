@@ -337,6 +337,10 @@ fn default_notify_finished_commands() -> bool {
     true
 }
 
+fn default_notify_bell() -> bool {
+    true
+}
+
 fn default_notify_after_secs() -> u32 {
     NOTIFY_AFTER_SECS_DEFAULT
 }
@@ -367,6 +371,9 @@ pub struct AppSettings {
     /// Commands shorter than this (seconds) never notify.
     #[serde(default = "default_notify_after_secs")]
     pub notify_after_secs: u32,
+    /// Mark the tab / notify when a program rings the bell out of view.
+    #[serde(default = "default_notify_bell")]
+    pub notify_bell: bool,
     /// Active theme style (UI + chrome + VTE). Missing on old configs → preset for `theme`.
     #[serde(default = "default_theme_style")]
     pub style: ThemeStyle,
@@ -389,6 +396,7 @@ impl Default for AppSettings {
             restore_session: true,
             notify_finished_commands: true,
             notify_after_secs: NOTIFY_AFTER_SECS_DEFAULT,
+            notify_bell: true,
         }
     }
 }

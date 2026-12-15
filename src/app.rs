@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use vte4::prelude::*;
 use vte4::Terminal;
 
@@ -42,6 +43,16 @@ struct Tab {
     focused: Cell<u32>,
     pill: GtkBox,
     label: gtk4::Label,
+    /// When this tab last sent a desktop notification, to pace bells.
+    last_notified: Cell<Option<Instant>>,
+}
+
+/// A bell this soon after the tab's last notification sends no new one, so a
+/// program ringing repeatedly, or at the end of a long command, notifies once.
+const BELL_NOTIFY_GAP: Duration = Duration::from_secs(3);
+
+fn bell_may_notify(since_last: Option<Duration>) -> bool {
+    since_last.is_none_or(|elapsed| elapsed >= BELL_NOTIFY_GAP)
 }
 
 struct AppState {
@@ -305,9 +316,32 @@ fn on_command_finished(state: &Rc<AppState>, terminal: &Terminal, done: &Finishe
         let settings = state.settings.borrow();
         (settings.notify_finished_commands, settings.notify_after_secs)
     };
-    if !enabled || done.duration < std::time::Duration::from_secs(u64::from(min_secs)) {
+    if !enabled || done.duration < Duration::from_secs(u64::from(min_secs)) {
         return;
     }
+    raise_attention(state, terminal, |_| true, |tab_title| {
+        notify::finished_text(&done.name, done.duration, tab_title)
+    });
+}
+
+/// A program rang the terminal bell.
+fn on_bell(state: &Rc<AppState>, terminal: &Terminal) {
+    if !state.settings.borrow().notify_bell {
+        return;
+    }
+    raise_attention(state, terminal, bell_may_notify, notify::bell_text);
+}
+
+/// Something happened in `terminal`: mark its tab if it is in the background,
+/// and notify the desktop if the whole window is. Does nothing when the pane is
+/// on screen. `may_notify` gets the time since the tab's last notification;
+/// `text` makes the summary and body from the tab title.
+fn raise_attention(
+    state: &Rc<AppState>,
+    terminal: &Terminal,
+    may_notify: impl Fn(Option<Duration>) -> bool,
+    text: impl Fn(&str) -> (String, String),
+) {
     let window_active = state.window.is_active();
     let (tab_name, tab_title) = {
         let tabs = state.tabs.borrow();
@@ -320,19 +354,20 @@ fn on_command_finished(state: &Rc<AppState>, terminal: &Terminal, done: &Finishe
         };
         let active_tab = index == state.active.get();
         if window_active && active_tab {
-            // It finished on screen.
+            // It happened on screen.
             return;
         }
         if !active_tab {
             tab.pill.add_css_class("attention");
         }
+        // The tab marker is enough while the window has focus.
+        if window_active || !may_notify(tab.last_notified.get().map(|t| t.elapsed())) {
+            return;
+        }
+        tab.last_notified.set(Some(Instant::now()));
         (tab.name.clone(), tab.label.text().to_string())
     };
-    if window_active {
-        // The tab marker is enough while the window has focus.
-        return;
-    }
-    let (summary, body) = notify::finished_text(&done.name, done.duration, &tab_title);
+    let (summary, body) = text(&tab_title);
     let replaces = state
         .notification_ids
         .borrow()
@@ -1164,6 +1199,7 @@ fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
         focused: Cell::new(focused_id),
         pill,
         label,
+        last_notified: Cell::new(None),
     });
 
     update_tabs_visibility(state);
@@ -1294,6 +1330,15 @@ fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Term
                 s.window.close();
             } else {
                 close_pane_by_id(&s, &name_c, pid);
+            }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(state);
+        terminal.connect_bell(move |term| {
+            if let Some(state) = weak.upgrade() {
+                on_bell(&state, term);
             }
         });
     }
@@ -1824,5 +1869,17 @@ fn close_active_tab(state: &Rc<AppState>) {
         .map(|t| t.name.clone());
     if let Some(name) = name {
         close_tab_by_name(state, &name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bells_are_paced_after_a_notification() {
+        assert!(bell_may_notify(None));
+        assert!(!bell_may_notify(Some(Duration::from_millis(200))));
+        assert!(bell_may_notify(Some(BELL_NOTIFY_GAP)));
     }
 }
