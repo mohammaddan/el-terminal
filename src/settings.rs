@@ -330,6 +330,17 @@ fn default_restore_session() -> bool {
     true
 }
 
+pub const NOTIFY_AFTER_SECS_DEFAULT: u32 = 10;
+pub const NOTIFY_AFTER_SECS_MAX: u32 = 3600;
+
+fn default_notify_finished_commands() -> bool {
+    true
+}
+
+fn default_notify_after_secs() -> u32 {
+    NOTIFY_AFTER_SECS_DEFAULT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: String,
@@ -350,6 +361,12 @@ pub struct AppSettings {
     /// Reopen the last window's tabs, splits and directories on startup.
     #[serde(default = "default_restore_session")]
     pub restore_session: bool,
+    /// Notify when a long command finishes in a tab you're not looking at.
+    #[serde(default = "default_notify_finished_commands")]
+    pub notify_finished_commands: bool,
+    /// Commands shorter than this (seconds) never notify.
+    #[serde(default = "default_notify_after_secs")]
+    pub notify_after_secs: u32,
     /// Active theme style (UI + chrome + VTE). Missing on old configs → preset for `theme`.
     #[serde(default = "default_theme_style")]
     pub style: ThemeStyle,
@@ -370,6 +387,8 @@ impl Default for AppSettings {
             ask_share_terminal_context: false,
             clipboard_write: ClipboardWrite::Ask,
             restore_session: true,
+            notify_finished_commands: true,
+            notify_after_secs: NOTIFY_AFTER_SECS_DEFAULT,
         }
     }
 }
@@ -400,6 +419,7 @@ impl AppSettings {
         } else {
             self.ask_prefix = prefix.to_string();
         }
+        self.notify_after_secs = self.notify_after_secs.clamp(1, NOTIFY_AFTER_SECS_MAX);
         self.style.normalize();
     }
 

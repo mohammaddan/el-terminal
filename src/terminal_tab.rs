@@ -1,4 +1,5 @@
 use crate::settings::{AppSettings, ClipboardWrite, ThemeStyle};
+use crate::pty_bridge::{BridgeEvent, FinishedCommand};
 use crate::terminal_links;
 use gtk4::gdk::prelude::DisplayExt;
 use gtk4::gdk::{ButtonEvent, EventType, RGBA};
@@ -29,11 +30,14 @@ pub struct SpawnOpts {
     pub command: Option<String>,
 }
 
-pub fn create_terminal(settings: &AppSettings) -> Terminal {
+/// A new terminal and the widget to put in the tab's tree for it (see
+/// `pane_node`). Insert the node right away: until it has a parent, the
+/// returned handle is the only thing keeping it alive.
+pub fn create_terminal(settings: &AppSettings) -> (Terminal, gtk4::Widget) {
     create_terminal_with(settings, SpawnOpts::default())
 }
 
-pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> Terminal {
+pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> (Terminal, gtk4::Widget) {
     let terminal = Terminal::new();
     terminal.set_hexpand(true);
     terminal.set_vexpand(true);
@@ -43,13 +47,141 @@ pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> Termina
     terminal_links::setup(&terminal, &settings.style.accent_blue);
     terminal.set_cursor_blink_mode(vte4::CursorBlinkMode::On);
     terminal.set_clear_background(false);
+    let node = wrap_with_scrollbar(&terminal);
 
     apply_font(&terminal, settings);
     apply_palette(&terminal, &settings.style);
     install_copy_handlers(&terminal);
     install_resize_watch(&terminal);
     spawn_shell(&terminal, &spawn);
+    (terminal, node.upcast())
+}
+
+/// CSS class of the overlay that holds a terminal and its scrollbar.
+const PANE_CLASS: &str = "terminal-pane";
+/// How long the scrollbar stays after the last scroll.
+const SCROLLBAR_LINGER: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// The widget that represents this pane in a tab's widget tree (stack child
+/// or split side): the overlay around the terminal and its scrollbar.
+pub fn pane_node(terminal: &Terminal) -> gtk4::Widget {
     terminal
+        .parent()
+        .filter(|parent| parent.has_css_class(PANE_CLASS))
+        .unwrap_or_else(|| terminal.clone().upcast())
+}
+
+/// Put the terminal in an overlay with a thin scrollbar on its right edge,
+/// driven by VTE's own adjustment (like GNOME Terminal, not a ScrolledWindow,
+/// which mis-sizes VTE and only shows a scrollbar when it thinks the child
+/// overflows). The scrollbar shows while you scroll through the scrollback or
+/// hover the edge, and fades out shortly after; output streaming at the
+/// bottom does not make it flash.
+fn wrap_with_scrollbar(terminal: &Terminal) -> gtk4::Overlay {
+    let overlay = gtk4::Overlay::new();
+    overlay.add_css_class(PANE_CLASS);
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(terminal));
+
+    let adjustment = terminal.vadjustment().unwrap_or_else(|| {
+        let adjustment = gtk4::Adjustment::new(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+        terminal.set_vadjustment(Some(&adjustment));
+        adjustment
+    });
+    let bar = gtk4::Scrollbar::new(gtk4::Orientation::Vertical, Some(&adjustment));
+    bar.add_css_class("terminal-scrollbar");
+    bar.set_halign(gtk4::Align::End);
+    bar.set_valign(gtk4::Align::Fill);
+    overlay.add_overlay(&bar);
+
+    let fade = Rc::new(ScrollbarFade::default());
+    let has_scrollback = |a: &gtk4::Adjustment| a.upper() - a.lower() > a.page_size() + 0.5;
+    bar.set_visible(has_scrollback(&adjustment));
+
+    let weak_bar = bar.downgrade();
+    adjustment.connect_changed(move |adjustment| {
+        if let Some(bar) = weak_bar.upgrade() {
+            bar.set_visible(has_scrollback(adjustment));
+        }
+    });
+
+    let weak_bar = bar.downgrade();
+    let on_scroll = fade.clone();
+    adjustment.connect_value_changed(move |adjustment| {
+        let at_bottom =
+            adjustment.value() + adjustment.page_size() >= adjustment.upper() - 0.5;
+        // Leaving or returning to the bottom is the user scrolling; staying
+        // there is just new output.
+        let was_at_bottom = on_scroll.at_bottom.replace(at_bottom);
+        if at_bottom && was_at_bottom {
+            return;
+        }
+        if let Some(bar) = weak_bar.upgrade() {
+            on_scroll.reveal(&bar);
+        }
+    });
+
+    let hover = gtk4::EventControllerMotion::new();
+    let on_enter = fade.clone();
+    hover.connect_enter(move |controller, _, _| {
+        on_enter.hovered.set(true);
+        if let Some(bar) = controller.widget() {
+            on_enter.reveal(&bar);
+        }
+    });
+    let on_leave = fade;
+    hover.connect_leave(move |controller| {
+        on_leave.hovered.set(false);
+        if let Some(bar) = controller.widget() {
+            on_leave.reveal(&bar);
+        }
+    });
+    bar.add_controller(hover);
+
+    overlay
+}
+
+/// Show/hide state for one pane's scrollbar.
+struct ScrollbarFade {
+    hide_timer: RefCell<Option<glib::SourceId>>,
+    hovered: Cell<bool>,
+    at_bottom: Cell<bool>,
+}
+
+impl Default for ScrollbarFade {
+    fn default() -> Self {
+        Self {
+            hide_timer: RefCell::new(None),
+            hovered: Cell::new(false),
+            at_bottom: Cell::new(true),
+        }
+    }
+}
+
+impl ScrollbarFade {
+    /// Show the bar now and (re)start the timer that hides it.
+    fn reveal(self: &Rc<Self>, bar: &impl IsA<gtk4::Widget>) {
+        bar.add_css_class("revealed");
+        if let Some(timer) = self.hide_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        let weak_bar = bar.as_ref().downgrade();
+        let weak_self = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(SCROLLBAR_LINGER, move || {
+            let Some(fade) = weak_self.upgrade() else {
+                return;
+            };
+            fade.hide_timer.borrow_mut().take();
+            if fade.hovered.get() {
+                return;
+            }
+            if let Some(bar) = weak_bar.upgrade() {
+                bar.remove_css_class("revealed");
+            }
+        });
+        *self.hide_timer.borrow_mut() = Some(timer);
+    }
 }
 
 pub fn apply_font(terminal: &Terminal, settings: &AppSettings) {
@@ -98,15 +230,19 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
         state.osc52_pending = None;
     });
 
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::channel::<BridgeEvent>();
     let weak = terminal.downgrade();
     let timer = glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
         let Some(term) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        while let Ok(text) = rx.try_recv() {
-            if !text.is_empty() {
-                offer_program_clipboard(&term, text);
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                BridgeEvent::Clipboard(text) if !text.is_empty() => {
+                    offer_program_clipboard(&term, text);
+                }
+                BridgeEvent::Clipboard(_) => {}
+                BridgeEvent::CommandFinished(done) => notify_command_finished(&term, &done),
             }
         }
         glib::ControlFlow::Continue
@@ -116,8 +252,8 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
         &shell,
         cwd.as_deref(),
         spawn.command.as_deref(),
-        move |text| {
-            let _ = tx.send(text);
+        move |event| {
+            let _ = tx.send(event);
         },
     ) {
         Ok(handle) => {
@@ -225,6 +361,7 @@ struct TextSpan {
 }
 
 thread_local! {
+    static COMMAND_FINISHED: RefCell<Option<CommandFinishedHandler>> = const { RefCell::new(None) };
     static CLIPBOARD_POLICY: Cell<ClipboardWrite> = Cell::new(ClipboardWrite::Ask);
     static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
     static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, glib::SourceId)>> =
@@ -481,6 +618,21 @@ fn current_selection(terminal: &Terminal) -> Option<String> {
         None
     } else {
         Some(text)
+    }
+}
+
+type CommandFinishedHandler = Rc<dyn Fn(&Terminal, &FinishedCommand)>;
+
+/// Called (on the GTK thread) whenever a foreground command ends in any pane.
+pub fn set_command_finished_handler(handler: impl Fn(&Terminal, &FinishedCommand) + 'static) {
+    COMMAND_FINISHED.with(|h| *h.borrow_mut() = Some(Rc::new(handler)));
+}
+
+fn notify_command_finished(terminal: &Terminal, done: &FinishedCommand) {
+    // Clone out first so the handler may itself touch the registry.
+    let handler = COMMAND_FINISHED.with(|h| h.borrow().clone());
+    if let Some(handler) = handler {
+        handler(terminal, done);
     }
 }
 

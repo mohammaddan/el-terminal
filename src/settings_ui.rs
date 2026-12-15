@@ -1,5 +1,6 @@
 use crate::settings::{
     default_theme_id, theme_ids, theme_labels, AppSettings, ClipboardWrite, FONT_SIZE_MAX, FONT_SIZE_MIN,
+    NOTIFY_AFTER_SECS_MAX,
 };
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
@@ -137,6 +138,31 @@ pub fn open_settings_dialog(
     restore_check.add_css_class("settings-check");
     content.append(&restore_check);
 
+    // Notifications
+    content.append(&section_label("Notifications"));
+
+    let notify_check = CheckButton::with_label("Notify when a long command finishes in another tab");
+    notify_check.set_active(current.notify_finished_commands);
+    notify_check.set_tooltip_text(Some(
+        "Marks the tab, and sends a desktop notification when the window is in the background. Works in any shell.",
+    ));
+    notify_check.add_css_class("settings-check");
+    content.append(&notify_check);
+
+    let notify_row = labeled_row("Only after (seconds)");
+    let notify_spin = SpinButton::with_range(1.0, NOTIFY_AFTER_SECS_MAX as f64, 1.0);
+    notify_spin.set_value(current.notify_after_secs as f64);
+    notify_spin.set_digits(0);
+    notify_spin.set_hexpand(true);
+    notify_spin.set_sensitive(current.notify_finished_commands);
+    notify_row.append(&notify_spin);
+    content.append(&notify_row);
+    notify_check.connect_toggled(clone!(
+        #[weak]
+        notify_spin,
+        move |check| notify_spin.set_sensitive(check.is_active())
+    ));
+
     // Clipboard
     content.append(&section_label("Clipboard"));
 
@@ -242,6 +268,10 @@ pub fn open_settings_dialog(
         #[strong]
         restore_check,
         #[strong]
+        notify_check,
+        #[strong]
+        notify_spin,
+        #[strong]
         previous,
         #[strong]
         committed,
@@ -264,6 +294,8 @@ pub fn open_settings_dialog(
             settings.ask_prefix = prefix_entry.text().to_string();
             settings.ask_share_terminal_context = share_ctx.is_active();
             settings.restore_session = restore_check.is_active();
+            settings.notify_finished_commands = notify_check.is_active();
+            settings.notify_after_secs = notify_spin.value() as u32;
             settings.clipboard_write = ClipboardWrite::ALL
                 .get(osc52_dropdown.selected() as usize)
                 .copied()

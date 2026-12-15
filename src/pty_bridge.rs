@@ -12,6 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 use vte4::prelude::*;
 use vte4::{Pty, PtyFlags, Terminal};
 
@@ -29,6 +30,160 @@ fn vte_version() -> u32 {
     unsafe {
         vte_get_major_version() * 10000 + vte_get_minor_version() * 100 + vte_get_micro_version()
     }
+}
+
+/// Something the bridge noticed in the shell's PTY, for the GTK thread.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BridgeEvent {
+    /// A program asked to set the clipboard (OSC 52).
+    Clipboard(String),
+    /// A command the shell ran in the foreground has finished.
+    CommandFinished(FinishedCommand),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedCommand {
+    /// The command line, as far as `/proc` shows it (e.g. `make -j8`).
+    pub name: String,
+    pub duration: Duration,
+}
+
+/// Longest command line kept for a notification.
+const COMMAND_NAME_MAX_CHARS: usize = 60;
+
+/// Follows the PTY's foreground process group. Any group other than the
+/// shell's own is a running command; the shell taking the foreground back
+/// means it finished. This needs no shell integration, so it works the same
+/// in bash, zsh and fish.
+struct CommandTracker {
+    shell_pid: i32,
+    running: Option<RunningCommand>,
+}
+
+struct RunningCommand {
+    pgrp: i32,
+    name: String,
+    started: Instant,
+}
+
+impl CommandTracker {
+    fn new(shell_pid: i32) -> Self {
+        Self {
+            shell_pid,
+            running: None,
+        }
+    }
+
+    /// Feed the current foreground group. `describe` gives a group's command
+    /// line and how long ago it started: the bridge may only notice a quiet
+    /// command at its next poll, so the start comes from the process itself.
+    /// A job stopped with Ctrl+Z also hands the foreground back, so
+    /// `is_stopped` keeps that from counting.
+    fn update(
+        &mut self,
+        foreground: i32,
+        now: Instant,
+        describe: impl Fn(i32) -> (String, Option<Duration>),
+        is_stopped: impl Fn(i32) -> bool,
+    ) -> Option<FinishedCommand> {
+        if foreground <= 0 {
+            return None;
+        }
+        if foreground != self.shell_pid {
+            // `a; b` hands the foreground from job to job: one command, timed
+            // from the first.
+            if self.running.is_none() {
+                let (name, age) = describe(foreground);
+                let started = age.and_then(|age| now.checked_sub(age)).unwrap_or(now);
+                self.running = Some(RunningCommand {
+                    pgrp: foreground,
+                    name,
+                    started,
+                });
+            }
+            return None;
+        }
+        let done = self.running.take()?;
+        if is_stopped(done.pgrp) {
+            return None;
+        }
+        Some(FinishedCommand {
+            name: done.name,
+            duration: now.saturating_duration_since(done.started),
+        })
+    }
+}
+
+fn foreground_pgrp(shell_master: i32) -> i32 {
+    unsafe { libc::tcgetpgrp(shell_master) }
+}
+
+/// Command line and age of a process group's leader.
+fn describe_process(pgrp: i32) -> (String, Option<Duration>) {
+    (process_name(pgrp), process_age(pgrp))
+}
+
+/// How long ago `pid` started, from `/proc/<pid>/stat` (field 22, in clock
+/// ticks since boot) and `/proc/uptime`.
+fn process_age(pid: i32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    // `rest` starts at field 3 (state); starttime is field 22.
+    let start_ticks: f64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks_per_sec <= 0 {
+        return None;
+    }
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let age = uptime - start_ticks / ticks_per_sec as f64;
+    (age >= 0.0).then(|| Duration::from_secs_f64(age))
+}
+
+/// The command line of a process group's leader, for display.
+fn process_name(pgrp: i32) -> String {
+    let from_cmdline = std::fs::read(format!("/proc/{pgrp}/cmdline"))
+        .ok()
+        .map(|raw| {
+            raw.split(|b| *b == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.trim().is_empty());
+    let name = from_cmdline
+        .or_else(|| {
+            std::fs::read_to_string(format!("/proc/{pgrp}/comm"))
+                .ok()
+                .map(|comm| comm.trim().to_string())
+        })
+        .unwrap_or_else(|| "command".to_string());
+    truncate_chars(&name, COMMAND_NAME_MAX_CHARS)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// True when the process exists and is stopped (state `T`).
+fn process_stopped(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // The name in parentheses may contain spaces; the state follows the last ')'.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+        .is_some_and(|state| state == 'T')
 }
 
 /// Bytes written to the bridge's wake pipe.
@@ -68,7 +223,7 @@ pub fn spawn(
     shell: &str,
     cwd: Option<&str>,
     command: Option<&str>,
-    on_clipboard: impl Fn(String) + Send + 'static,
+    on_event: impl Fn(BridgeEvent) + Send + 'static,
 ) -> Result<BridgeHandle, String> {
     let vte_pty = Pty::new_sync(PtyFlags::DEFAULT, None::<&gio::Cancellable>)
         .map_err(|err| err.to_string())?;
@@ -104,7 +259,7 @@ pub fn spawn(
     thread::Builder::new()
         .name("pty-bridge".into())
         .spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, on_clipboard);
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid as i32, on_event);
         })
         .expect("pty bridge thread");
 
@@ -116,8 +271,10 @@ fn run_bridge(
     vte_slave: OwnedFd,
     vte_master: OwnedFd,
     wake_r: OwnedFd,
-    on_clipboard: impl Fn(String),
+    shell_pid: i32,
+    on_event: impl Fn(BridgeEvent),
 ) {
+    let mut commands = CommandTracker::new(shell_pid);
     let mut to_vte = Vec::new();
     let mut to_shell = Vec::new();
     let mut osc = Osc52Sniffer::default();
@@ -199,7 +356,7 @@ fn run_bridge(
                 Ok(0) => shell_done = true,
                 Ok(n) => {
                     for text in osc.push(&scratch[..n]) {
-                        on_clipboard(text);
+                        on_event(BridgeEvent::Clipboard(text));
                     }
                     to_vte.extend_from_slice(&scratch[..n]);
                 }
@@ -231,6 +388,14 @@ fn run_bridge(
         if shell_done {
             // Nothing can reach the shell any more.
             to_shell.clear();
+        } else {
+            // Checked every pass, so a finish is seen within one poll timeout.
+            let foreground = foreground_pgrp(shell_master.as_raw_fd());
+            if let Some(done) =
+                commands.update(foreground, Instant::now(), describe_process, process_stopped)
+            {
+                on_event(BridgeEvent::CommandFinished(done));
+            }
         }
     }
 }
@@ -337,7 +502,12 @@ fn open_pty_pair() -> Result<(OwnedFd, OwnedFd), String> {
     if rc < 0 {
         return Err(io::Error::last_os_error().to_string());
     }
-    Ok((own_fd(master), own_fd(slave)))
+    let (master, slave) = (own_fd(master), own_fd(slave));
+    // Keep other shells from inheriting these. The slave still reaches its own
+    // child: Stdio dup2()s it onto 0/1/2, which clears the flag on the copies.
+    set_cloexec(master.as_raw_fd())?;
+    set_cloexec(slave.as_raw_fd())?;
+    Ok((master, slave))
 }
 
 fn open_slave(master: i32) -> Result<OwnedFd, String> {
@@ -449,6 +619,123 @@ fn write_all_fd(fd: i32, buf: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tracker_reports_a_command_once_with_its_duration() {
+        let start = Instant::now();
+        let mut t = CommandTracker::new(100);
+        let make = |_| ("make -j8".to_string(), None);
+        let running = |_| false;
+        assert_eq!(t.update(100, start, make, running), None);
+        assert_eq!(t.update(200, start, make, running), None);
+        // Next job of `a; b`: still the same command, timed from the first.
+        let b = |_| ("b".to_string(), None);
+        assert_eq!(t.update(201, start + Duration::from_secs(5), b, running), None);
+        let done = t.update(100, start + Duration::from_secs(12), make, running);
+        assert_eq!(
+            done,
+            Some(FinishedCommand {
+                name: "make -j8".into(),
+                duration: Duration::from_secs(12),
+            })
+        );
+        assert_eq!(t.update(100, start + Duration::from_secs(13), make, running), None);
+    }
+
+    #[test]
+    fn tracker_times_from_the_process_start_not_from_when_it_was_noticed() {
+        let noticed = Instant::now() + Duration::from_secs(10);
+        let mut t = CommandTracker::new(100);
+        // First seen 0.2 s after it started (between two polls).
+        t.update(200, noticed, |_| ("sleep 1".into(), Some(Duration::from_millis(200))), |_| false);
+        let done = t
+            .update(100, noticed + Duration::from_millis(800), |_| ("".into(), None), |_| false)
+            .unwrap();
+        assert_eq!(done.duration, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn tracker_ignores_suspended_jobs_and_errors() {
+        let start = Instant::now();
+        let mut t = CommandTracker::new(100);
+        let vim = |_| ("vim".to_string(), None);
+        assert_eq!(t.update(-1, start, vim, |_| false), None);
+        t.update(300, start, vim, |_| false);
+        // Ctrl+Z: the shell is back in front but vim is only stopped.
+        assert_eq!(t.update(100, start + Duration::from_secs(60), vim, |_| true), None);
+    }
+
+    #[test]
+    fn long_command_lines_are_shortened() {
+        let long = "x".repeat(100);
+        let short = truncate_chars(&long, COMMAND_NAME_MAX_CHARS);
+        assert_eq!(short.chars().count(), COMMAND_NAME_MAX_CHARS);
+        assert!(short.ends_with('…'));
+        assert_eq!(truncate_chars("ls -la", COMMAND_NAME_MAX_CHARS), "ls -la");
+    }
+
+    /// End to end: an interactive bash behind the bridge runs `sleep`, and
+    /// the bridge reports it finished with the right name and duration.
+    #[test]
+    fn bridge_reports_a_finished_command_from_a_real_shell() {
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        let (vte_master, vte_slave) = open_pty_pair().unwrap();
+        set_raw(vte_slave.as_raw_fd()).unwrap();
+        set_nonblock(vte_slave.as_raw_fd()).unwrap();
+        let keyboard = dup_fd(vte_master.as_raw_fd()).unwrap();
+        set_nonblock(keyboard.as_raw_fd()).unwrap();
+
+        let (shell_master, shell_slave) = open_pty_pair().unwrap();
+        set_nonblock(shell_master.as_raw_fd()).unwrap();
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--norc", "--noprofile", "-i"]);
+        let stdout = shell_slave.try_clone().unwrap();
+        let stderr = shell_slave.try_clone().unwrap();
+        cmd.stdin(Stdio::from(shell_slave))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as i32;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (wake_r, wake_w) = os_pipe().unwrap();
+        set_nonblock(wake_r.as_raw_fd()).unwrap();
+        let bridge = thread::spawn(move || {
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, move |event| {
+                let _ = tx.send(event);
+            });
+        });
+
+        // Let bash start, then "type" a command like VTE would.
+        thread::sleep(Duration::from_millis(300));
+        write_all_fd(keyboard.as_raw_fd(), b"sleep 0.4\n").unwrap();
+
+        let event = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no command-finished event");
+        match event {
+            BridgeEvent::CommandFinished(done) => {
+                assert_eq!(done.name, "sleep 0.4");
+                assert!(done.duration >= Duration::from_millis(300), "{:?}", done.duration);
+                assert!(done.duration < Duration::from_secs(3), "{:?}", done.duration);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        write_all_fd(keyboard.as_raw_fd(), b"exit\n").unwrap();
+        let _ = write_all_fd(wake_w.as_raw_fd(), &[WAKE_STOP]);
+        bridge.join().unwrap();
+        let _ = child.wait();
+    }
+
     fn winsize(fd: i32) -> (u16, u16) {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) }, 0);
@@ -482,7 +769,7 @@ mod tests {
         let (wake_r, wake_w) = os_pipe().unwrap();
         set_nonblock(wake_r.as_raw_fd()).unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, |_| {});
         });
         let handle = BridgeHandle {
             wake: Arc::new(wake_w),
@@ -529,7 +816,7 @@ mod tests {
 
         let (wake_r, _wake_w) = os_pipe().unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, |_| {});
         });
         bridge.join().unwrap();
 

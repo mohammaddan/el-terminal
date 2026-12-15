@@ -381,3 +381,46 @@ popover.menu modelbutton:hover {
   background-color: alpha(@accent_blue, 0.22);
   color: @fg_primary;
 }
+
+/* A long command finished in this (background) tab */
+.tab-pill.attention {
+  border-color: alpha(@warning, 0.6);
+  color: @fg_primary;
+}
+
+.tab-pill.attention .tab-dot {
+  background-color: @warning;
+  box-shadow: 0 0 0 2px alpha(@warning, 0.25);
+}
+
+/* Per-pane scrollbar over the terminal's right edge. Hidden until you
+   scroll through the scrollback or hover the edge (see wrap_with_scrollbar). */
+scrollbar.terminal-scrollbar {
+  background-color: transparent;
+  border: none;
+  margin: 2px;
+  opacity: 0;
+  transition: opacity 250ms ease-out;
+}
+
+scrollbar.terminal-scrollbar.revealed {
+  opacity: 1;
+  transition: opacity 120ms ease-in;
+}
+
+scrollbar.terminal-scrollbar slider {
+  background-color: alpha(@fg_primary, 0.35);
+  border: none;
+  border-radius: 999px;
+  min-width: 4px;
+  min-height: 32px;
+}
+
+scrollbar.terminal-scrollbar:hover slider {
+  background-color: alpha(@fg_primary, 0.55);
+  min-width: 8px;
+}
+
+scrollbar.terminal-scrollbar slider:active {
+  background-color: alpha(@accent_blue, 0.75);
+}

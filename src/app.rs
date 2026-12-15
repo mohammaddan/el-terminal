@@ -2,6 +2,8 @@ use crate::ask::{self, AskPanel};
 use crate::chrome::{self, ChromeBackground};
 use crate::context_menu;
 use crate::launch;
+use crate::notify;
+use crate::pty_bridge::FinishedCommand;
 use crate::search_bar::SearchBar;
 use crate::session::{self, Node, Session, SplitDirection, TabLayout};
 use crate::settings::{AppSettings, FONT_SIZE_MAX, FONT_SIZE_MIN};
@@ -20,6 +22,7 @@ use gtk4::{
     Widget, STYLE_PROVIDER_PRIORITY_APPLICATION,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::env;
 use std::path::Path;
 use std::rc::Rc;
@@ -54,6 +57,8 @@ struct AppState {
     search_bar: RefCell<Option<Rc<SearchBar>>>,
     /// Held while this window is open, so other launches know it is running.
     _instance_lock: Option<session::InstanceLock>,
+    /// Desktop notification id per tab name, to update or close it.
+    notification_ids: RefCell<HashMap<String, u32>>,
     /// Consumed by the first tab only (`--command` / `-e`).
     pending_command: RefCell<Option<String>>,
     /// Absolute cwd for the first pane (`--working-directory` / `--dir`).
@@ -193,6 +198,7 @@ pub fn build_ui(app: &Application) {
         ask_panel: RefCell::new(Some(ask_panel.clone())),
         search_bar: RefCell::new(None),
         _instance_lock: instance_lock,
+        notification_ids: RefCell::new(HashMap::new()),
         pending_command: RefCell::new(launch_opts.command),
         pending_cwd: RefCell::new(launch_opts.working_directory),
     });
@@ -243,6 +249,33 @@ pub fn build_ui(app: &Application) {
 
     {
         let weak = Rc::downgrade(&state);
+        terminal_tab::set_command_finished_handler(move |terminal, done| {
+            if let Some(state) = weak.upgrade() {
+                on_command_finished(&state, terminal, done);
+            }
+        });
+    }
+    {
+        // Coming back to the window: the active tab's news has been seen.
+        let weak = Rc::downgrade(&state);
+        state.window.connect_is_active_notify(move |window| {
+            if !window.is_active() {
+                return;
+            }
+            if let Some(state) = weak.upgrade() {
+                let name = state
+                    .tabs
+                    .borrow()
+                    .get(state.active.get())
+                    .map(|t| t.name.clone());
+                if let Some(name) = name {
+                    clear_attention(&state, &name);
+                }
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&state);
         state.window.connect_close_request(move |_| {
             if let Some(state) = weak.upgrade() {
                 save_session(&state);
@@ -263,6 +296,64 @@ pub fn build_ui(app: &Application) {
         add_tab(&state);
     }
     state.window.present();
+}
+
+/// A command ended in some pane. Tell the user if they weren't watching.
+fn on_command_finished(state: &Rc<AppState>, terminal: &Terminal, done: &FinishedCommand) {
+    let (enabled, min_secs) = {
+        let settings = state.settings.borrow();
+        (settings.notify_finished_commands, settings.notify_after_secs)
+    };
+    if !enabled || done.duration < std::time::Duration::from_secs(u64::from(min_secs)) {
+        return;
+    }
+    let window_active = state.window.is_active();
+    let (tab_name, tab_title) = {
+        let tabs = state.tabs.borrow();
+        let Some((index, tab)) = tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.panes.iter().any(|p| p.terminal == *terminal))
+        else {
+            return;
+        };
+        let active_tab = index == state.active.get();
+        if window_active && active_tab {
+            // It finished on screen.
+            return;
+        }
+        if !active_tab {
+            tab.pill.add_css_class("attention");
+        }
+        (tab.name.clone(), tab.label.text().to_string())
+    };
+    if window_active {
+        // The tab marker is enough while the window has focus.
+        return;
+    }
+    let (summary, body) = notify::finished_text(&done.name, done.duration, &tab_title);
+    let replaces = state
+        .notification_ids
+        .borrow()
+        .get(&tab_name)
+        .copied()
+        .unwrap_or(0);
+    let weak = Rc::downgrade(state);
+    notify::send(&summary, &body, replaces, move |id| {
+        if let Some(state) = weak.upgrade() {
+            state.notification_ids.borrow_mut().insert(tab_name, id);
+        }
+    });
+}
+
+/// The user is looking at `tab_name`: drop its marker and notification.
+fn clear_attention(state: &AppState, tab_name: &str) {
+    if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == tab_name) {
+        tab.pill.remove_css_class("attention");
+    }
+    if let Some(id) = state.notification_ids.borrow_mut().remove(tab_name) {
+        notify::close(id);
+    }
 }
 
 /// Rebuild the saved tabs. False when nothing could be restored.
@@ -323,6 +414,12 @@ fn layout_from_widget(widget: &Widget, terminals: &mut Vec<Terminal>) -> Node {
         return Node::Pane {
             cwd: terminal_tab::shell_cwd(terminal),
         };
+    }
+    // A pane is an overlay holding the terminal and its scrollbar.
+    if let Some(pane) = widget.downcast_ref::<gtk4::Overlay>() {
+        if let Some(child) = pane.child() {
+            return layout_from_widget(&child, terminals);
+        }
     }
     if let Some(paned) = widget.downcast_ref::<Paned>() {
         let (start, end) = (paned.start_child(), paned.end_child());
@@ -1069,13 +1166,13 @@ fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
 /// One new shell in `tab_name`, registered in `panes`.
 fn build_pane(state: &Rc<AppState>, tab_name: &str, opts: SpawnOpts, panes: &mut Vec<Pane>) -> Widget {
     let pane_id = next_id(state);
-    let terminal = terminal_tab::create_terminal_with(&state.settings.borrow(), opts);
+    let (terminal, node) = terminal_tab::create_terminal_with(&state.settings.borrow(), opts);
     wire_pane(state, tab_name, pane_id, &terminal);
     panes.push(Pane {
         id: pane_id,
         terminal: terminal.clone(),
     });
-    terminal.upcast()
+    node
 }
 
 /// Recreate a saved split tree, starting each shell in its saved folder.
@@ -1307,6 +1404,14 @@ fn select_tab_by_name(state: &AppState, name: &str) {
     state.stack.set_visible_child_name(name);
     state.active.set(index);
     if let Some(tab) = tabs.get(index) {
+        tab.pill.remove_css_class("attention");
+    }
+    if state.window.is_active() {
+        if let Some(id) = state.notification_ids.borrow_mut().remove(name) {
+            notify::close(id);
+        }
+    }
+    if let Some(tab) = tabs.get(index) {
         let focused = tab.focused.get();
         if let Some(pane) = tab.panes.iter().find(|p| p.id == focused) {
             pane.terminal.grab_focus();
@@ -1395,19 +1500,21 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
     };
 
     let new_pane_id = next_id(state);
-    let new_terminal = terminal_tab::create_terminal(&state.settings.borrow());
+    let (new_terminal, new_node) = terminal_tab::create_terminal(&state.settings.borrow());
 
     let paned = new_paned(orientation);
 
-    let Some(parent) = terminal.parent() else {
+    // Panes sit in the tree as their overlays (terminal + scrollbar).
+    let node = terminal_tab::pane_node(&terminal);
+    let Some(parent) = node.parent() else {
         return;
     };
 
     // GtkPaned refuses children that still have a parent — unparent first.
     if parent == state.stack {
-        state.stack.remove(&terminal);
-        paned.set_start_child(Some(&terminal));
-        paned.set_end_child(Some(&new_terminal));
+        state.stack.remove(&node);
+        paned.set_start_child(Some(&node));
+        paned.set_end_child(Some(&new_node));
         state.stack.add_named(&paned, Some(&tab_name));
         state.stack.set_visible_child_name(&tab_name);
         if let Some(tab) = state
@@ -1419,16 +1526,14 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
             tab.root = paned.clone().upcast();
         }
     } else if let Ok(parent_paned) = parent.downcast::<Paned>() {
-        let was_start = parent_paned
-            .start_child()
-            .is_some_and(|c| c == terminal.clone().upcast::<Widget>());
+        let was_start = parent_paned.start_child().is_some_and(|c| c == node);
         if was_start {
             parent_paned.set_start_child(Widget::NONE);
         } else {
             parent_paned.set_end_child(Widget::NONE);
         }
-        paned.set_start_child(Some(&terminal));
-        paned.set_end_child(Some(&new_terminal));
+        paned.set_start_child(Some(&node));
+        paned.set_end_child(Some(&new_node));
         if was_start {
             parent_paned.set_start_child(Some(&paned));
         } else {
@@ -1524,7 +1629,8 @@ fn close_pane_by_id(state: &Rc<AppState>, tab_name: &str, pane_id: u32) {
         pane.terminal.clone()
     };
 
-    let Some(parent) = terminal.parent() else {
+    let terminal_widget = terminal_tab::pane_node(&terminal);
+    let Some(parent) = terminal_widget.parent() else {
         return;
     };
     let Ok(parent_paned) = parent.downcast::<Paned>() else {
@@ -1533,7 +1639,6 @@ fn close_pane_by_id(state: &Rc<AppState>, tab_name: &str, pane_id: u32) {
 
     let start = parent_paned.start_child();
     let end = parent_paned.end_child();
-    let terminal_widget = terminal.clone().upcast::<Widget>();
     let sibling = if start.as_ref() == Some(&terminal_widget) {
         end
     } else if end.as_ref() == Some(&terminal_widget) {
@@ -1627,6 +1732,9 @@ fn close_tab_by_name(state: &Rc<AppState>, name: &str) {
 
     let tab = state.tabs.borrow_mut().remove(index);
     state.tab_strip.remove(&tab.pill);
+    if let Some(id) = state.notification_ids.borrow_mut().remove(&tab.name) {
+        notify::close(id);
+    }
     state.stack.remove(&tab.root);
 
     let new_index = if index >= state.tabs.borrow().len() {
@@ -1678,18 +1786,19 @@ fn reset_last_tab(state: &Rc<AppState>) {
     }
 
     // Collapse to the focused terminal as the sole root.
-    if let Some(parent) = keep_terminal.parent() {
+    let keep_node = terminal_tab::pane_node(&keep_terminal);
+    if let Some(parent) = keep_node.parent() {
         if let Ok(paned) = parent.downcast::<Paned>() {
             paned.set_start_child(gtk4::Widget::NONE);
             paned.set_end_child(gtk4::Widget::NONE);
         }
     }
     state.stack.remove(&old_root);
-    state.stack.add_named(&keep_terminal, Some(&name));
+    state.stack.add_named(&keep_node, Some(&name));
     state.stack.set_visible_child_name(&name);
 
     if let Some(tab) = state.tabs.borrow_mut().first_mut() {
-        tab.root = keep_terminal.clone().upcast();
+        tab.root = keep_node.clone();
         tab.panes.retain(|p| p.id == keep_id);
         tab.focused.set(keep_id);
     }
