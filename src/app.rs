@@ -3,6 +3,7 @@ use crate::chrome::{self, ChromeBackground};
 use crate::context_menu;
 use crate::launch;
 use crate::notify;
+use crate::prompt_marks;
 use crate::pty_bridge::FinishedCommand;
 use crate::search_bar::SearchBar;
 use crate::session::{self, Node, Session, SplitDirection, TabLayout};
@@ -929,6 +930,17 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
                 return glib::Propagation::Proceed;
             }
             match key {
+                Key::Up | Key::KP_Up | Key::Down | Key::KP_Down => {
+                    let direction = if matches!(key, Key::Up | Key::KP_Up) {
+                        prompt_marks::Direction::Previous
+                    } else {
+                        prompt_marks::Direction::Next
+                    };
+                    if let Some(term) = active_terminal(&state) {
+                        prompt_marks::jump(&term, direction);
+                    }
+                    glib::Propagation::Stop
+                }
                 Key::c | Key::C => {
                     if let Some(term) = active_terminal(&state) {
                         terminal_tab::copy_selection(&term);

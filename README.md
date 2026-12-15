@@ -19,6 +19,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Right-click context menu: Copy, Paste, Select All, Find, New Tab, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
+- Jump between earlier commands in the scrollback with `Ctrl+Shift+↑` / `↓`. Each line you press Enter on at the shell prompt is remembered, so this works in any shell without setup; lines typed inside programs like vim or ssh aren't marked
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
 - Theme presets: Glass Dark, Nord, Solarized Dark, Light
@@ -47,6 +48,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Ctrl+Shift+C` / `V` | Copy / Paste |
 | `Ctrl+Shift+A` | Select all |
 | `Ctrl+Shift+F` | Search scrollback (prefills a one-line selection) |
+| `Ctrl+Shift+↑` / `↓` | Jump to the previous / next command in the scrollback |
 | `Enter` / `Shift+Enter` in search | Previous (older) / next (newer) match; `Ctrl+Shift+G` / `Ctrl+G` also work |
 | `Esc` in search | Close search and return to the terminal |
 | `Ctrl+Shift+T` | New tab |

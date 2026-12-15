@@ -10,6 +10,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -195,6 +196,8 @@ pub struct BridgeHandle {
     wake: Arc<OwnedFd>,
     /// The shell process started by this bridge.
     pid: u32,
+    /// Whether the shell itself, not a command it started, owns the terminal.
+    shell_foreground: Arc<AtomicBool>,
 }
 
 impl BridgeHandle {
@@ -203,6 +206,12 @@ impl BridgeHandle {
     pub fn shell_cwd(&self) -> Option<String> {
         let path = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
         path.to_str().map(str::to_string)
+    }
+
+    /// True while the shell is at its prompt (or reading a line), false while a
+    /// command it started holds the terminal, as of the bridge's last pass.
+    pub fn shell_has_foreground(&self) -> bool {
+        self.shell_foreground.load(Ordering::Relaxed)
     }
 
     /// Stop the thread. Dropping the bridge closes the shell's PTY master,
@@ -251,6 +260,8 @@ pub fn spawn(
     terminal.set_pty(Some(&vte_pty));
     terminal.watch_child(glib::Pid(pid as i32));
 
+    let shell_foreground = Arc::new(AtomicBool::new(false));
+    let foreground_flag = shell_foreground.clone();
     let wake_destroy = wake_w.clone();
     terminal.connect_destroy(move |_| {
         let _ = write_all_fd(wake_destroy.as_raw_fd(), &[WAKE_STOP]);
@@ -259,11 +270,23 @@ pub fn spawn(
     thread::Builder::new()
         .name("pty-bridge".into())
         .spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid as i32, on_event);
+            run_bridge(
+                shell_master,
+                vte_slave,
+                vte_master,
+                wake_r,
+                pid as i32,
+                &foreground_flag,
+                on_event,
+            );
         })
         .expect("pty bridge thread");
 
-    Ok(BridgeHandle { wake: wake_w, pid })
+    Ok(BridgeHandle {
+        wake: wake_w,
+        pid,
+        shell_foreground,
+    })
 }
 
 fn run_bridge(
@@ -272,6 +295,7 @@ fn run_bridge(
     vte_master: OwnedFd,
     wake_r: OwnedFd,
     shell_pid: i32,
+    shell_foreground: &AtomicBool,
     on_event: impl Fn(BridgeEvent),
 ) {
     let mut commands = CommandTracker::new(shell_pid);
@@ -387,10 +411,12 @@ fn run_bridge(
         }
         if shell_done {
             // Nothing can reach the shell any more.
+            shell_foreground.store(false, Ordering::Relaxed);
             to_shell.clear();
         } else {
             // Checked every pass, so a finish is seen within one poll timeout.
             let foreground = foreground_pgrp(shell_master.as_raw_fd());
+            shell_foreground.store(foreground == shell_pid, Ordering::Relaxed);
             if let Some(done) =
                 commands.update(foreground, Instant::now(), describe_process, process_stopped)
             {
@@ -708,15 +734,20 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (wake_r, wake_w) = os_pipe().unwrap();
         set_nonblock(wake_r.as_raw_fd()).unwrap();
+        let foreground = Arc::new(AtomicBool::new(false));
+        let flag = foreground.clone();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, move |event| {
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, &flag, move |event| {
                 let _ = tx.send(event);
             });
         });
 
         // Let bash start, then "type" a command like VTE would.
         thread::sleep(Duration::from_millis(300));
+        assert!(foreground.load(Ordering::Relaxed), "shell should own the terminal at its prompt");
         write_all_fd(keyboard.as_raw_fd(), b"sleep 0.4\n").unwrap();
+        thread::sleep(Duration::from_millis(250));
+        assert!(!foreground.load(Ordering::Relaxed), "sleep should own the terminal");
 
         let event = rx
             .recv_timeout(Duration::from_secs(5))
@@ -769,11 +800,12 @@ mod tests {
         let (wake_r, wake_w) = os_pipe().unwrap();
         set_nonblock(wake_r.as_raw_fd()).unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), |_| {});
         });
         let handle = BridgeHandle {
             wake: Arc::new(wake_w),
             pid: std::process::id(),
+            shell_foreground: Arc::new(AtomicBool::new(false)),
         };
 
         let wait_for = |want: (u16, u16)| {
@@ -816,7 +848,7 @@ mod tests {
 
         let (wake_r, _wake_w) = os_pipe().unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), |_| {});
         });
         bridge.join().unwrap();
 

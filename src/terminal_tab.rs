@@ -54,6 +54,7 @@ pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> (Termin
     install_copy_handlers(&terminal);
     install_resize_watch(&terminal);
     install_file_drop(&terminal);
+    crate::prompt_marks::install(&terminal);
     spawn_shell(&terminal, &spawn);
     (terminal, node.upcast())
 }
@@ -455,6 +456,16 @@ thread_local! {
     static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
     static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, glib::SourceId)>> =
         RefCell::new(HashMap::new());
+}
+
+/// Whether the pane's shell, rather than a program it started, owns the
+/// terminal. Assumed true when the shell runs without the bridge.
+pub fn shell_has_foreground(terminal: &Terminal) -> bool {
+    BRIDGES.with(|map| {
+        map.borrow()
+            .get(&terminal_key(terminal))
+            .is_none_or(|(handle, _)| handle.shell_has_foreground())
+    })
 }
 
 /// The directory the pane's shell is in, if it is known to be local.

@@ -8,6 +8,7 @@ mod launch;
 mod llm;
 mod notify;
 mod osc52;
+mod prompt_marks;
 mod pty_bridge;
 mod search_bar;
 mod session;
