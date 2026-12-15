@@ -12,6 +12,7 @@ use crate::settings_ui;
 use crate::tab_bar;
 use crate::terminal_links;
 use crate::terminal_tab::{self, SpawnOpts};
+use crate::welcome;
 use gtk4::gdk::{self, Key, ModifierType};
 use gtk4::gio;
 use gtk4::glib::{self, clone};
@@ -216,6 +217,7 @@ pub fn build_ui(app: &Application) {
     });
     apply_theme_style(&state);
     terminal_tab::set_clipboard_policy(state.settings.borrow().clipboard_write);
+    prompt_marks::set_separators(state.settings.borrow().prompt_separators);
 
     let search_bar = {
         let weak = Rc::downgrade(&state);
@@ -306,6 +308,13 @@ pub fn build_ui(app: &Application) {
         && session::load().is_some_and(|saved| restore_session(&state, &saved));
     if !restored {
         add_tab(&state);
+    }
+    if only_window && !explicit_launch && state.settings.borrow().show_shortcuts {
+        // Still in the same main loop turn as the spawn, so this is on screen
+        // before anything the shell prints.
+        if let Some(pane) = state.tabs.borrow().first().and_then(|tab| tab.panes.first()) {
+            pane.terminal.feed(welcome::text().as_bytes());
+        }
     }
     state.window.present();
 }
@@ -1084,12 +1093,14 @@ fn apply_settings_to_all(state: &AppState) {
     apply_theme_style(state);
     let settings = state.settings.borrow().clone();
     terminal_tab::set_clipboard_policy(settings.clipboard_write);
+    prompt_marks::set_separators(settings.prompt_separators);
     let tabs = state.tabs.borrow();
     for tab in tabs.iter() {
         for pane in &tab.panes {
             terminal_tab::apply_font(&pane.terminal, &settings);
             terminal_tab::apply_palette(&pane.terminal, &settings.style);
             terminal_links::set_link_color(&pane.terminal, &settings.style.accent_blue);
+            prompt_marks::refresh(&pane.terminal);
         }
     }
 }

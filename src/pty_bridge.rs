@@ -4,6 +4,7 @@
 //! another PTY. This thread copies bytes between them and reports OSC 52.
 
 use crate::osc52::Osc52Sniffer;
+use crate::prompt_gap::PromptGap;
 use gtk4::gio;
 use gtk4::glib;
 use std::io;
@@ -31,6 +32,13 @@ fn vte_version() -> u32 {
     unsafe {
         vte_get_major_version() * 10000 + vte_get_minor_version() * 100 + vte_get_micro_version()
     }
+}
+
+/// Whether to add a blank row before zsh prompts, for the separator line.
+static PROMPT_GAPS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_prompt_gaps(enabled: bool) {
+    PROMPT_GAPS.store(enabled, Ordering::Relaxed);
 }
 
 /// Something the bridge noticed in the shell's PTY, for the GTK thread.
@@ -302,6 +310,7 @@ fn run_bridge(
     let mut to_vte = Vec::new();
     let mut to_shell = Vec::new();
     let mut osc = Osc52Sniffer::default();
+    let mut gap = PromptGap::default();
     let mut last_winsize = (0u16, 0u16);
     let mut scratch = [0u8; READ_CHUNK];
     // Set once the shell side reports EOF/EIO/HUP. The bridge then stops
@@ -382,7 +391,10 @@ fn run_bridge(
                     for text in osc.push(&scratch[..n]) {
                         on_event(BridgeEvent::Clipboard(text));
                     }
-                    to_vte.extend_from_slice(&scratch[..n]);
+                    let enabled = PROMPT_GAPS.load(Ordering::Relaxed)
+                        && foreground_pgrp(shell_master.as_raw_fd()) == shell_pid;
+                    let columns = usize::from(last_winsize.1);
+                    gap.copy(&scratch[..n], columns, enabled, &mut to_vte);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}

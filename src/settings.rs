@@ -337,6 +337,14 @@ fn default_notify_finished_commands() -> bool {
     true
 }
 
+fn default_prompt_separators() -> bool {
+    true
+}
+
+fn default_show_shortcuts() -> bool {
+    true
+}
+
 fn default_notify_bell() -> bool {
     true
 }
@@ -374,6 +382,12 @@ pub struct AppSettings {
     /// Mark the tab / notify when a program rings the bell out of view.
     #[serde(default = "default_notify_bell")]
     pub notify_bell: bool,
+    /// Draw a thin line above each prompt.
+    #[serde(default = "default_prompt_separators")]
+    pub prompt_separators: bool,
+    /// List useful shortcuts in the first tab when the first window opens.
+    #[serde(default = "default_show_shortcuts")]
+    pub show_shortcuts: bool,
     /// Active theme style (UI + chrome + VTE). Missing on old configs → preset for `theme`.
     #[serde(default = "default_theme_style")]
     pub style: ThemeStyle,
@@ -397,6 +411,8 @@ impl Default for AppSettings {
             notify_finished_commands: true,
             notify_after_secs: NOTIFY_AFTER_SECS_DEFAULT,
             notify_bell: true,
+            prompt_separators: true,
+            show_shortcuts: true,
         }
     }
 }

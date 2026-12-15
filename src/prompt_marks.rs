@@ -1,4 +1,5 @@
-//! Jumping between the command lines in a pane's scrollback.
+//! Command lines in a pane's scrollback: jumping between them, and the thin
+//! line drawn above each one.
 //!
 //! Each time you press Enter while the shell (not a program it started) owns
 //! the terminal, the cursor's line is remembered as a command line, so this
@@ -11,7 +12,9 @@
 //!   when old scrollback is trimmed or `clear` drops it, and VTE doesn't expose
 //!   it. `cursor row + 1 - upper` never overestimates it and is exact while
 //!   the cursor is on the bottom row (as it is at a prompt after any output),
-//!   so a running maximum of it follows the offset.
+//!   so a running maximum of it follows the offset. While the view is at the
+//!   bottom, `calibrate` measures it exactly, which also covers a cursor near
+//!   the top after `clear` or Ctrl+L.
 //! - Changing the width re-wraps long lines, which renumbers rows. Each mark
 //!   keeps its line's text and is found again by that text when it no longer
 //!   matches its row.
@@ -20,9 +23,11 @@ use crate::terminal_tab;
 use gtk4::gdk::{Key, ModifierType};
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::EventControllerKey;
-use std::cell::RefCell;
+use gtk4::{DrawingArea, EventControllerKey};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
 use vte4::prelude::*;
 use vte4::{Format, Terminal};
 
@@ -31,6 +36,11 @@ const MAX_MARKS: usize = 2000;
 /// Rows of context kept above a command line when jumping to it, so the first
 /// line of a two-line prompt stays in view.
 const CONTEXT_ROWS: i64 = 1;
+/// Longest wrapped command line followed back to its first row.
+const MAX_WRAPPED_ROWS: i64 = 100;
+/// Wait for a resize to settle this long before finding marks again, since
+/// that reads the whole scrollback.
+const REANCHOR_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -56,9 +66,28 @@ struct PaneMarks {
     offset: i64,
     /// Width the offset was measured at; a change re-wraps and renumbers.
     columns: i64,
+    /// The last line Enter was pressed on, to recognise continuation lines.
+    last_entered: Option<Entered>,
+    /// Text left of the cursor when the newest mark was made, until its final
+    /// text is known (see `settle`).
+    settling: Option<String>,
+    /// Overlay that draws the separators, and where (pixels from its top).
+    area: glib::WeakRef<DrawingArea>,
+    lines: Rc<RefCell<Vec<i32>>>,
+    reanchor_timer: Option<glib::SourceId>,
+}
+
+#[derive(Clone, Copy)]
+struct Entered {
+    /// Last row of the line.
+    end: i64,
+    /// The command's own prompt looks like a continuation prompt (`> `), so
+    /// that look says nothing about the lines after it.
+    ambiguous: bool,
 }
 
 thread_local! {
+    static SEPARATORS: Cell<bool> = const { Cell::new(true) };
     static MARKS: RefCell<HashMap<usize, PaneMarks>> = RefCell::new(HashMap::new());
 }
 
@@ -72,18 +101,33 @@ fn with_marks<R>(terminal: &Terminal, f: impl FnOnce(&mut PaneMarks) -> R) -> R 
 
 /// Start marking command lines in this pane.
 pub fn install(terminal: &Terminal) {
-    terminal.connect_contents_changed(|terminal| {
-        if terminal_tab::shell_has_foreground(terminal) {
-            with_marks(terminal, |pane| sample_offset(terminal, pane));
-        }
-    });
+    terminal.connect_contents_changed(refresh);
+    terminal.connect_char_size_changed(|terminal, _, _| refresh(terminal));
+    if let Some(adjustment) = terminal.vadjustment() {
+        let weak = terminal.downgrade();
+        adjustment.connect_value_changed(move |_| {
+            if let Some(terminal) = weak.upgrade() {
+                refresh(&terminal);
+            }
+        });
+        let weak = terminal.downgrade();
+        adjustment.connect_changed(move |_| {
+            if let Some(terminal) = weak.upgrade() {
+                refresh(&terminal);
+            }
+        });
+    }
 
     let enter = EventControllerKey::new();
     enter.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = terminal.downgrade();
     enter.connect_key_pressed(move |_, key, _code, mods| {
         let plain = !mods.intersects(ModifierType::CONTROL_MASK | ModifierType::ALT_MASK);
-        if plain && (key == Key::Return || key == Key::KP_Enter) {
+        // An abandoned line (Ctrl+C) stays on screen as a section of its own.
+        let abandon = mods.contains(ModifierType::CONTROL_MASK)
+            && !mods.intersects(ModifierType::SHIFT_MASK | ModifierType::ALT_MASK)
+            && key == Key::c;
+        if abandon || (plain && (key == Key::Return || key == Key::KP_Enter)) {
             if let Some(terminal) = weak.upgrade() {
                 record(&terminal);
             }
@@ -93,8 +137,195 @@ pub fn install(terminal: &Terminal) {
     terminal.add_controller(enter);
 
     terminal.connect_destroy(|terminal| {
-        MARKS.with(|map| map.borrow_mut().remove(&key(terminal)));
+        let pane = MARKS.with(|map| map.borrow_mut().remove(&key(terminal)));
+        if let Some(timer) = pane.and_then(|pane| pane.reanchor_timer) {
+            timer.remove();
+        }
     });
+}
+
+/// Turn the separator lines on or off. Call `refresh` on open panes after.
+pub fn set_separators(enabled: bool) {
+    SEPARATORS.with(|s| s.set(enabled));
+    crate::pty_bridge::set_prompt_gaps(enabled);
+}
+
+/// The click-through layer that draws this pane's separators, to be put over
+/// the terminal.
+pub fn separator_layer(terminal: &Terminal) -> DrawingArea {
+    let area = DrawingArea::new();
+    area.add_css_class("prompt-separators");
+    area.set_can_target(false);
+    let lines = with_marks(terminal, |pane| {
+        pane.area = area.downgrade();
+        pane.lines.clone()
+    });
+    area.set_draw_func(move |area, cr, width, _height| {
+        let color = area.color();
+        cr.set_source_rgba(
+            color.red().into(),
+            color.green().into(),
+            color.blue().into(),
+            color.alpha().into(),
+        );
+        for &y in lines.borrow().iter() {
+            cr.rectangle(0.0, y.into(), width.into(), 1.0);
+        }
+        let _ = cr.fill();
+    });
+    let weak = terminal.downgrade();
+    area.connect_resize(move |_, _, _| {
+        if let Some(terminal) = weak.upgrade() {
+            refresh(&terminal);
+        }
+    });
+    area
+}
+
+/// Bring the offset and the separators up to date with the terminal. Redraws
+/// only when a line moved, so streaming output costs no extra painting.
+pub fn refresh(terminal: &Terminal) {
+    let at_prompt = terminal_tab::shell_has_foreground(terminal);
+    let (area, rewrapped) = with_marks(terminal, |pane| {
+        let rewrapped = at_prompt && sample_offset(terminal, pane) && !pane.marks.is_empty();
+        settle(terminal, pane);
+        let Some(area) = pane.area.upgrade() else {
+            return (None, rewrapped);
+        };
+        let lines = if SEPARATORS.with(Cell::get) {
+            separator_positions(terminal, pane, &area, at_prompt)
+        } else {
+            Vec::new()
+        };
+        let moved = *pane.lines.borrow() != lines;
+        *pane.lines.borrow_mut() = lines;
+        (moved.then_some(area), rewrapped)
+    });
+    if let Some(area) = area {
+        area.queue_draw();
+    }
+    if rewrapped {
+        schedule_reanchor(terminal);
+    }
+}
+
+/// Shells redraw the line once Enter is pressed, for example to remove a grey
+/// autosuggestion. When the cursor has left the newest mark's line, take its
+/// text again, provided it still starts with what was typed.
+fn settle(terminal: &Terminal, pane: &mut PaneMarks) {
+    let (Some(typed), Some(last)) = (&pane.settling, pane.last_entered) else {
+        return;
+    };
+    if terminal.cursor_position().1 <= last.end {
+        return;
+    }
+    if let Some(mark) = pane.marks.last_mut() {
+        let text = row_text(terminal, mark.row);
+        if !text.is_empty() && text.starts_with(typed.as_str()) {
+            mark.text = text;
+        }
+    }
+    pane.settling = None;
+}
+
+fn schedule_reanchor(terminal: &Terminal) {
+    let weak = terminal.downgrade();
+    let timer = glib::timeout_add_local_once(REANCHOR_DELAY, move || {
+        let Some(terminal) = weak.upgrade() else {
+            return;
+        };
+        with_marks(&terminal, |pane| {
+            pane.reanchor_timer = None;
+            reanchor(&terminal, pane);
+        });
+        refresh(&terminal);
+    });
+    let old = with_marks(terminal, |pane| pane.reanchor_timer.replace(timer));
+    if let Some(old) = old {
+        old.remove();
+    }
+}
+
+/// Pixel rows, within `area`, of the lines above the command lines in view:
+/// the marked ones plus the prompt being typed at.
+fn separator_positions(
+    terminal: &Terminal,
+    pane: &PaneMarks,
+    area: &DrawingArea,
+    at_prompt: bool,
+) -> Vec<i32> {
+    let Some(adjustment) = terminal.vadjustment() else {
+        return Vec::new();
+    };
+    let Some(origin) = terminal.compute_point(area, &gtk4::graphene::Point::new(0.0, 0.0)) else {
+        return Vec::new();
+    };
+    let columns = terminal.column_count();
+    let first = pane.offset + adjustment.value().floor() as i64;
+    let last = first + terminal.row_count();
+    let mut rows: Vec<i64> = pane
+        .marks
+        .iter()
+        .filter(|mark| (first..=last).contains(&mark.row))
+        .filter(|mark| same_line(&row_text(terminal, mark.row), columns, mark))
+        .map(|mark| mark.row)
+        .collect();
+    if at_prompt {
+        let (_, cursor_row) = terminal.cursor_position();
+        let row = line_start(terminal, pane, cursor_row);
+        let text = row_text(terminal, row);
+        if !text.trim().is_empty()
+            && !is_continuation(pane.last_entered, row, &text)
+            && rows.last().is_none_or(|&newest| newest < row)
+        {
+            rows.push(row);
+        }
+    }
+    let top = pane.offset as f64 + adjustment.value();
+    let height = terminal.char_height() as f64;
+    rows.into_iter()
+        // Nothing in view above the top row to separate it from.
+        .filter(|&row| row as f64 > top)
+        .map(|row| {
+            // A blank row above the prompt becomes the line's margins.
+            let gap = row_text(terminal, row - 1).trim().is_empty();
+            let line = row as f64 - top - if gap { 0.5 } else { 0.0 };
+            (f64::from(origin.y()) + line * height).round() as i32
+        })
+        .collect()
+}
+
+/// First row of the wrapped line that `row` is part of.
+fn line_start(terminal: &Terminal, pane: &PaneMarks, row: i64) -> i64 {
+    let columns = terminal.column_count();
+    let mut start = row;
+    while start > pane.offset && row - start < MAX_WRAPPED_ROWS {
+        if row_text(terminal, start - 1).is_empty() {
+            break;
+        }
+        // VTE puts a newline between rows unless the first one wrapped.
+        let (text, _) =
+            terminal.text_range_format(Format::Text, start - 1, 0, start, columns);
+        if text.is_none_or(|text| text.trim_end_matches('\n').contains('\n')) {
+            break;
+        }
+        start -= 1;
+    }
+    start
+}
+
+/// Whether `text` at `row` continues the command entered just above it: a
+/// shell's secondary prompt (`> `, zsh's `for> `) directly below that line.
+fn is_continuation(last: Option<Entered>, row: i64, text: &str) -> bool {
+    last.is_some_and(|last| !last.ambiguous && row == last.end + 1)
+        && looks_like_continuation(text)
+}
+
+fn looks_like_continuation(text: &str) -> bool {
+    text.split_once('>').is_some_and(|(before, after)| {
+        before.chars().all(|c| c.is_ascii_lowercase() || c == ' ')
+            && (after.is_empty() || after.starts_with(' '))
+    })
 }
 
 /// Scroll to the previous or next command line. False when there is none.
@@ -137,14 +368,32 @@ fn record(terminal: &Terminal) {
     if !terminal_tab::shell_has_foreground(terminal) {
         return;
     }
-    let (_, row) = terminal.cursor_position();
-    let text = row_text(terminal, row);
-    if text.trim().is_empty() {
-        return;
-    }
+    let (cursor_column, cursor_row) = terminal.cursor_position();
     let columns = terminal.column_count();
     with_marks(terminal, |pane| {
         sample_offset(terminal, pane);
+        let row = line_start(terminal, pane, cursor_row);
+        let text = row_text(terminal, row);
+        if text.trim().is_empty() {
+            return;
+        }
+        if is_continuation(pane.last_entered, row, &text) {
+            if let Some(last) = &mut pane.last_entered {
+                last.end = cursor_row;
+            }
+            return;
+        }
+        pane.settling = if row == cursor_row {
+            let (typed, _) =
+                terminal.text_range_format(Format::Text, row, 0, row, cursor_column);
+            typed.map(|typed| typed.trim_end().to_string())
+        } else {
+            Some(text.clone())
+        };
+        pane.last_entered = Some(Entered {
+            end: cursor_row,
+            ambiguous: looks_like_continuation(&text),
+        });
         // Marks from before a re-wrap are renumbered when next needed; never
         // keep one at or below the new row, which only grows.
         pane.marks.retain(|mark| mark.row < row);
@@ -158,20 +407,64 @@ fn record(terminal: &Terminal) {
 
 /// Update the scroll offset estimate. Call only while the shell owns the
 /// terminal: a full-screen program's screen says nothing about scrollback.
-fn sample_offset(terminal: &Terminal, pane: &mut PaneMarks) {
+/// True when the width changed, which moves every mark.
+fn sample_offset(terminal: &Terminal, pane: &mut PaneMarks) -> bool {
     let Some(adjustment) = terminal.vadjustment() else {
-        return;
+        return false;
     };
     let (_, cursor_row) = terminal.cursor_position();
     let estimate = offset_estimate(cursor_row, adjustment.upper());
     let columns = terminal.column_count();
-    if columns != pane.columns {
+    let rewrapped = columns != pane.columns;
+    if rewrapped {
         // Re-wrapping renumbers rows, so the old maximum no longer holds.
         pane.columns = columns;
         pane.offset = estimate;
     } else {
         pane.offset = pane.offset.max(estimate);
     }
+    if let Some(exact) = calibrate(terminal, &adjustment, cursor_row, pane.offset) {
+        pane.offset = exact;
+    }
+    rewrapped
+}
+
+/// The exact offset, while the view is at the bottom: finds which absolute
+/// rows hold the text now shown. (VTE's lookups by pixel would be more direct,
+/// but they crash when used between a scroll and the next repaint.)
+fn calibrate(
+    terminal: &Terminal,
+    adjustment: &gtk4::Adjustment,
+    cursor_row: i64,
+    likely: i64,
+) -> Option<i64> {
+    let value = adjustment.value();
+    let bottom = (adjustment.upper() - adjustment.page_size()).max(0.0);
+    if value.fract() != 0.0 || value < bottom {
+        return None;
+    }
+    let value = value as i64;
+    let rows = terminal.row_count();
+    let columns = terminal.column_count();
+    let shown = terminal.text_format(Format::Text)?;
+    let shown = shown.trim_end();
+    if shown.trim().is_empty() {
+        return None;
+    }
+    let is_top = |top: i64| {
+        let (text, _) =
+            terminal.text_range_format(Format::Text, top, 0, top + rows - 1, columns);
+        text.is_some_and(|text| text.trim_end() == shown)
+    };
+    // The cursor is on screen, so the top row is at most a screen above it.
+    let candidates = (cursor_row - rows + 1).max(0)..=cursor_row;
+    let guess = likely + value;
+    let top = if candidates.contains(&guess) && is_top(guess) {
+        guess
+    } else {
+        candidates.into_iter().find(|&top| is_top(top))?
+    };
+    (top >= value).then_some(top - value)
 }
 
 fn offset_estimate(cursor_row: i64, upper: f64) -> i64 {
@@ -295,6 +588,19 @@ mod tests {
             .collect();
         let found = reanchor_rows(&marks, &rows, 100, 80);
         assert_eq!(found, vec![mark(101, "$ ls"), mark(103, "$ ls")]);
+    }
+
+    #[test]
+    fn continuation_lines_belong_to_the_command_above() {
+        let after = |ambiguous| Some(Entered { end: 10, ambiguous });
+        assert!(is_continuation(after(false), 11, "for> echo hi"));
+        assert!(is_continuation(after(false), 11, ">"));
+        assert!(is_continuation(after(false), 11, "cmdsubst quote> x"));
+        // Not directly below, a normal prompt, or a shell whose prompt is `> `.
+        assert!(!is_continuation(after(false), 12, "> echo hi"));
+        assert!(!is_continuation(after(false), 11, "me@host:~$ a > b"));
+        assert!(!is_continuation(after(true), 11, "> echo hi"));
+        assert!(!is_continuation(None, 11, "> echo hi"));
     }
 
     #[test]

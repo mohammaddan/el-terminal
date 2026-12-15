@@ -8,6 +8,7 @@ mod launch;
 mod llm;
 mod notify;
 mod osc52;
+mod prompt_gap;
 mod prompt_marks;
 mod pty_bridge;
 mod search_bar;
@@ -17,6 +18,7 @@ mod settings_ui;
 mod tab_bar;
 mod terminal_links;
 mod terminal_tab;
+mod welcome;
 
 use gtk4::gio;
 use gtk4::glib;

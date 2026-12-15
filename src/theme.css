@@ -393,6 +393,11 @@ popover.menu modelbutton:hover {
   box-shadow: 0 0 0 2px alpha(@warning, 0.25);
 }
 
+/* 1px line above each prompt (drawn by prompt_marks, in this color). */
+.prompt-separators {
+  color: alpha(@fg_primary, 0.18);
+}
+
 /* Per-pane scrollbar over the terminal's right edge. Hidden until you
    scroll through the scrollback or hover the edge (see wrap_with_scrollbar). */
 scrollbar.terminal-scrollbar {

@@ -138,6 +138,25 @@ pub fn open_settings_dialog(
     restore_check.add_css_class("settings-check");
     content.append(&restore_check);
 
+    let shortcuts_check = CheckButton::with_label("Show shortcuts in the first tab");
+    shortcuts_check.set_active(current.show_shortcuts);
+    shortcuts_check.set_tooltip_text(Some(
+        "Lists a few useful shortcuts when the first window opens. Other tabs and windows start empty.",
+    ));
+    shortcuts_check.add_css_class("settings-check");
+    content.append(&shortcuts_check);
+
+    // Terminal
+    content.append(&section_label("Terminal"));
+
+    let separators_check = CheckButton::with_label("Draw a line between commands");
+    separators_check.set_active(current.prompt_separators);
+    separators_check.set_tooltip_text(Some(
+        "A thin line above each prompt, separating one command and its output from the next.",
+    ));
+    separators_check.add_css_class("settings-check");
+    content.append(&separators_check);
+
     // Notifications
     content.append(&section_label("Notifications"));
 
@@ -282,6 +301,10 @@ pub fn open_settings_dialog(
         #[strong]
         bell_check,
         #[strong]
+        shortcuts_check,
+        #[strong]
+        separators_check,
+        #[strong]
         previous,
         #[strong]
         committed,
@@ -307,6 +330,8 @@ pub fn open_settings_dialog(
             settings.notify_finished_commands = notify_check.is_active();
             settings.notify_after_secs = notify_spin.value() as u32;
             settings.notify_bell = bell_check.is_active();
+            settings.show_shortcuts = shortcuts_check.is_active();
+            settings.prompt_separators = separators_check.is_active();
             settings.clipboard_write = ClipboardWrite::ALL
                 .get(osc52_dropdown.selected() as usize)
                 .copied()

@@ -85,6 +85,7 @@ fn wrap_with_scrollbar(terminal: &Terminal) -> gtk4::Overlay {
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
     overlay.set_child(Some(terminal));
+    overlay.add_overlay(&crate::prompt_marks::separator_layer(terminal));
 
     let adjustment = terminal.vadjustment().unwrap_or_else(|| {
         let adjustment = gtk4::Adjustment::new(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
