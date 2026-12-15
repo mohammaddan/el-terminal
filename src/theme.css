@@ -153,14 +153,21 @@ vte-terminal {
   background-color: transparent;
 }
 
+/* One 1px line. System themes add their own lines, padding and margins here;
+   GTK keeps a few pixels on each side draggable (see new_paned). */
 .terminal-paned>separator {
-  background-color: @border_subtle;
-  min-width: 5px;
-  min-height: 5px;
+  background: none;
+  background-color: alpha(@fg_primary, 0.4);
+  border: none;
+  box-shadow: none;
+  margin: 0;
+  padding: 0;
+  min-width: 1px;
+  min-height: 1px;
 }
 
 .terminal-paned>separator:hover {
-  background-color: alpha(@accent_green, 0.45);
+  background-color: @accent_green;
 }
 
 /* Outer popover shell: no border (avoids double frame with contents). */

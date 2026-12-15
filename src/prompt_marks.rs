@@ -36,6 +36,9 @@ const MAX_MARKS: usize = 2000;
 /// Rows of context kept above a command line when jumping to it, so the first
 /// line of a two-line prompt stays in view.
 const CONTEXT_ROWS: i64 = 1;
+/// Space left at both ends of a separator, so it doesn't touch the divider
+/// between split panes.
+const LINE_INSET: f64 = 10.0;
 /// Longest wrapped command line followed back to its first row.
 const MAX_WRAPPED_ROWS: i64 = 100;
 /// Wait for a resize to settle this long before finding marks again, since
@@ -169,7 +172,8 @@ pub fn separator_layer(terminal: &Terminal) -> DrawingArea {
             color.alpha().into(),
         );
         for &y in lines.borrow().iter() {
-            cr.rectangle(0.0, y.into(), width.into(), 1.0);
+            let length = (f64::from(width) - 2.0 * LINE_INSET).max(0.0);
+            cr.rectangle(LINE_INSET, y.into(), length, 1.0);
         }
         let _ = cr.fill();
     });

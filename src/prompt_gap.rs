@@ -44,7 +44,9 @@ impl PromptGap {
             out.push(byte);
             if self.prompt_starts_after(byte, columns) {
                 if enabled && !self.fresh {
-                    out.extend_from_slice(b"\r\n");
+                    // zsh leaves the row filled with spaces; erase them, or
+                    // it wraps into several rows when the pane narrows.
+                    out.extend_from_slice(b"\x1b[K\r\n");
                 }
                 self.fresh = false;
             }
@@ -100,7 +102,7 @@ mod tests {
         assert_eq!(run(&mut gap, &format!("{mark}$ "), true), format!("{mark}$ "));
         assert_eq!(
             run(&mut gap, &format!("\r\nhi\r\n{mark}$ "), true),
-            format!("\r\nhi\r\n{mark}\r\n$ ")
+            format!("\r\nhi\r\n{mark}\x1b[K\r\n$ ")
         );
         assert_eq!(
             run(&mut gap, &format!("\r\n{mark}$ "), false),
@@ -118,7 +120,7 @@ mod tests {
     #[test]
     fn finds_the_prompt_across_any_chunk_split() {
         let text = format!("hi\r\n{}$ ", prompt(60));
-        let want = format!("hi\r\n{}\r\n$ ", prompt(60));
+        let want = format!("hi\r\n{}\x1b[K\r\n$ ", prompt(60));
         for at in 0..text.len() {
             let mut gap = PromptGap::default();
             let out = run(&mut gap, &text[..at], true) + &run(&mut gap, &text[at..], true);

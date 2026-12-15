@@ -1268,7 +1268,8 @@ fn new_paned(orientation: Orientation) -> Paned {
     paned.add_css_class("terminal-paned");
     paned.set_hexpand(true);
     paned.set_vexpand(true);
-    paned.set_wide_handle(true);
+    // A narrow handle gets extra grab room from GTK; a wide one doesn't.
+    paned.set_wide_handle(false);
     paned.set_resize_start_child(true);
     paned.set_resize_end_child(true);
     paned.set_shrink_start_child(false);
