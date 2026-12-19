@@ -196,35 +196,142 @@ popover.menu modelbutton:hover {
   background-color: alpha(@accent_green, 0.15);
 }
 
-/* Settings dialog */
+/* Settings window: sidebar of pages, rows grouped in cards */
 .settings-dialog {
   background-color: @settings_bg;
   color: @fg_primary;
 }
 
-.settings-section {
-  font-weight: 600;
-  font-size: 13px;
+.settings-sidebar {
+  background-color: alpha(@fg_primary, 0.03);
+  border-right: 1px solid @border_subtle;
+  padding: 12px 8px;
+}
+
+.settings-sidebar list,
+.settings-sidebar row {
+  background: transparent;
+}
+
+.settings-sidebar row {
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 1px 0;
+  color: @fg_muted;
+}
+
+.settings-sidebar row:hover {
+  background-color: alpha(@fg_primary, 0.06);
   color: @fg_primary;
 }
 
-.settings-label {
+.settings-sidebar row:selected {
+  background-color: alpha(@accent_green, 0.16);
+  color: @fg_primary;
+}
+
+.settings-page {
+  padding: 22px 28px 28px 28px;
+}
+
+.settings-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: @fg_primary;
+}
+
+.settings-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: @fg_muted;
+  margin-left: 2px;
+}
+
+.settings-group {
+  background-color: alpha(@fg_primary, 0.04);
+  border: 1px solid @border_subtle;
+  border-radius: 10px;
+}
+
+.settings-row {
+  padding: 12px 14px;
+  min-height: 36px;
+}
+
+.settings-group > .settings-row:not(:last-child) {
+  border-bottom: 1px solid @border_subtle;
+}
+
+.settings-row-title {
+  color: @fg_primary;
+}
+
+.settings-row-description,
+.settings-hint {
   color: @fg_muted;
   font-size: 12px;
 }
 
 .settings-hint {
+  margin: 0 2px;
+}
+
+.settings-dialog entry,
+.settings-dialog spinbutton,
+.settings-dialog dropdown > button,
+.settings-font {
+  background-image: none;
+  background-color: alpha(@fg_primary, 0.06);
+  border: 1px solid @border_subtle;
+  border-radius: 8px;
+  box-shadow: none;
+  color: @fg_primary;
+  min-height: 32px;
+}
+
+.settings-dialog entry:focus-within,
+.settings-dialog spinbutton:focus-within {
+  border-color: alpha(@accent_green, 0.6);
+}
+
+.settings-dialog dropdown > button:hover,
+.settings-font:hover {
+  background-color: alpha(@fg_primary, 0.10);
+}
+
+.settings-dialog spinbutton > button {
+  background: none;
+  border: none;
+  box-shadow: none;
   color: @fg_muted;
-  font-size: 11px;
+}
+
+.settings-dialog spinbutton > button:hover {
+  color: @fg_primary;
+}
+
+.settings-dialog switch {
+  background-color: alpha(@fg_primary, 0.16);
+  border: none;
+}
+
+.settings-dialog switch:checked {
+  background-color: @accent_green;
+}
+
+.settings-bar {
+  border-top: 1px solid @border_subtle;
+  padding: 12px 16px;
 }
 
 .settings-btn {
+  background-image: none;
   background-color: alpha(@fg_primary, 0.08);
   border: 1px solid @border_subtle;
-  border-radius: 6px;
+  border-radius: 8px;
   color: @fg_primary;
-  padding: 4px 12px;
-  min-height: 28px;
+  padding: 4px 16px;
+  min-height: 30px;
 }
 
 .settings-btn:hover {
@@ -232,12 +339,12 @@ popover.menu modelbutton:hover {
 }
 
 .settings-btn-primary {
-  background-color: alpha(@accent_green, 0.25);
-  border-color: alpha(@accent_green, 0.45);
+  background-color: alpha(@accent_green, 0.28);
+  border-color: alpha(@accent_green, 0.55);
 }
 
 .settings-btn-primary:hover {
-  background-color: alpha(@accent_green, 0.35);
+  background-color: alpha(@accent_green, 0.40);
 }
 
 /* Ask side panel */
@@ -286,6 +393,8 @@ popover.menu modelbutton:hover {
 
 .ask-submit,
 .ask-apply {
+  background-image: none;
+  box-shadow: none;
   background-color: alpha(@accent_green, 0.22);
   border: 1px solid alpha(@accent_green, 0.4);
   border-radius: 6px;
@@ -297,6 +406,21 @@ popover.menu modelbutton:hover {
 .ask-submit:hover,
 .ask-apply:hover {
   background-color: alpha(@accent_green, 0.35);
+}
+
+.ask-explain {
+  background-image: none;
+  box-shadow: none;
+  background-color: alpha(@fg_primary, 0.08);
+  border: 1px solid @border_subtle;
+  border-radius: 6px;
+  color: @fg_primary;
+  padding: 4px 10px;
+  min-height: 26px;
+}
+
+.ask-explain:hover {
+  background-color: alpha(@fg_primary, 0.14);
 }
 
 .ask-status {

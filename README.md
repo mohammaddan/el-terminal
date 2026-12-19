@@ -37,6 +37,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 
 **Ask AI**
 - Side panel (toolbar **Ask** or `Ctrl+Shift+/`): prompt → reply; **Apply** / **Run** only on shell code blocks
+- **Explain** (`Ctrl+Shift+E`, the right-click menu, or the panel's button): sends the last command and its output (or the selected text) to Ask and asks what went wrong. It always sends that text, even when terminal context sharing is off
 - In-shell: type `?? your question` (or your configured prefix) and press Enter — the answer prints in the terminal below the command (panel stays closed)
 - Terminal context (cwd, title, recent output) is sent only when **Share terminal context** is enabled; the Ask panel / in-shell output shows when sharing is active
 - Streaming and non-streaming OpenAI-compatible `/chat/completions` responses
@@ -61,6 +62,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Alt+Left` / `Right` / `Up` / `Down` | Focus pane in that direction |
 | `Ctrl+Shift+,` | Settings |
 | `Ctrl+Shift+/` | Toggle Ask panel |
+| `Ctrl+Shift+E` | Explain the selected text, or the last command and its output, with Ask |
 | `Ctrl+Shift+Q` | Quit |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the focused pane in / out / reset |
 | `Ctrl+scroll` | Zoom the pane under the mouse |

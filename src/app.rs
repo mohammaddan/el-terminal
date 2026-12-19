@@ -245,6 +245,12 @@ pub fn build_ui(app: &Application) {
         ),
     );
 
+    ask_panel.explain_button().connect_clicked(clone!(
+        #[strong]
+        state,
+        move |_| explain(&state)
+    ));
+
     install_drag(&top_bar, &state.window);
     install_resize(&overlay, &state.window);
     install_menu(&menu_btn, &state);
@@ -739,6 +745,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Split Down"), Some("win.split-down"));
     menu.append(Some("Find…"), Some("win.find"));
     menu.append(Some("Ask…"), Some("win.ask"));
+    menu.append(Some("Explain Last Command"), Some("win.explain"));
     menu.append(Some("Settings…"), Some("win.settings"));
     menu.append(Some("Quit"), Some("win.quit"));
 
@@ -785,6 +792,56 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         move |_, _| toggle_ask(&state)
     ));
     state.window.add_action(&ask_action);
+
+    let explain_action = gio::SimpleAction::new("explain", None);
+    explain_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| explain(&state)
+    ));
+    state.window.add_action(&explain_action);
+}
+
+/// Ask to explain the selected text, or else the last command and its output.
+fn explain(state: &Rc<AppState>) {
+    let Some(panel) = state.ask_panel.borrow().clone() else {
+        return;
+    };
+    let Some(term) = active_terminal(state) else {
+        return;
+    };
+    let selected = term
+        .has_selection()
+        .then(|| term.text_selected(vte4::Format::Text))
+        .flatten()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let prompt = match selected {
+        Some(text) => ask::explain_prompt(None, &text),
+        None => match prompt_marks::last_command(&term) {
+            Some((command, output)) => ask::explain_prompt(Some(&command), &output),
+            None => {
+                panel.notify("No command to explain yet: run one, or select some text first.");
+                return;
+            }
+        },
+    };
+    let settings = state.settings.borrow().clone();
+    AskPanel::run_prompt(
+        &panel,
+        &prompt,
+        &settings,
+        clone!(
+            #[strong]
+            state,
+            move || active_terminal(&state)
+        ),
+        clone!(
+            #[strong]
+            state,
+            move || open_settings(&state)
+        ),
+    );
 }
 
 fn install_actions(state: &Rc<AppState>) {
@@ -1029,6 +1086,10 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
                 }
                 Key::slash | Key::question => {
                     toggle_ask(&state);
+                    glib::Propagation::Stop
+                }
+                Key::e | Key::E => {
+                    explain(&state);
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,

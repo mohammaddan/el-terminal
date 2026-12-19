@@ -21,6 +21,7 @@ pub struct AskPanel {
     status: Label,
     prompt: TextView,
     ask_btn: Button,
+    explain_btn: Button,
     visible: RefCell<bool>,
     busy: RefCell<bool>,
 }
@@ -62,10 +63,18 @@ impl AskPanel {
         prompt_scroll.add_css_class("ask-prompt-scroll");
         root.append(&prompt_scroll);
 
+        let explain_btn = Button::with_label("Explain last command");
+        explain_btn.add_css_class("ask-explain");
+        explain_btn.set_tooltip_text(Some(
+            "Send the last command and its output, or the selected text (Ctrl+Shift+E)",
+        ));
         let ask_btn = Button::with_label("Ask");
         ask_btn.add_css_class("ask-submit");
-        ask_btn.set_halign(Align::End);
-        root.append(&ask_btn);
+        let actions = GtkBox::new(Orientation::Horizontal, 6);
+        actions.set_halign(Align::End);
+        actions.append(&explain_btn);
+        actions.append(&ask_btn);
+        root.append(&actions);
 
         let status = Label::new(None);
         status.add_css_class("ask-status");
@@ -89,6 +98,7 @@ impl AskPanel {
             status,
             prompt,
             ask_btn,
+            explain_btn,
             visible: RefCell::new(false),
             busy: RefCell::new(false),
         });
@@ -106,6 +116,10 @@ impl AskPanel {
 
     pub fn widget(&self) -> &GtkBox {
         &self.root
+    }
+
+    pub fn explain_button(&self) -> &Button {
+        &self.explain_btn
     }
 
     pub fn is_visible(&self) -> bool {
@@ -133,6 +147,12 @@ impl AskPanel {
     pub fn set_status(&self, text: &str) {
         self.status.remove_css_class("ask-status-sharing");
         self.status.set_text(text);
+    }
+
+    /// Show the panel with a message, for when there is nothing to ask.
+    pub fn notify(&self, text: &str) {
+        self.set_visible(true);
+        self.set_status(text);
     }
 
     pub fn set_status_sharing(&self, text: &str) {
@@ -270,6 +290,7 @@ impl AskPanel {
         }
         panel.clear_results();
         panel.ask_btn.set_sensitive(false);
+        panel.explain_btn.set_sensitive(false);
         *panel.busy.borrow_mut() = true;
 
         let context = if settings.ask_share_terminal_context {
@@ -300,6 +321,7 @@ impl AskPanel {
                         Ok(Ok(reply)) => {
                             *panel.busy.borrow_mut() = false;
                             panel.ask_btn.set_sensitive(true);
+                            panel.explain_btn.set_sensitive(true);
                             let gt = get_terminal.clone();
                             panel.show_reply(reply, move || gt());
                             glib::ControlFlow::Break
@@ -307,6 +329,7 @@ impl AskPanel {
                         Ok(Err(err)) => {
                             *panel.busy.borrow_mut() = false;
                             panel.ask_btn.set_sensitive(true);
+                            panel.explain_btn.set_sensitive(true);
                             panel.set_status(&err);
                             glib::ControlFlow::Break
                         }
@@ -314,6 +337,7 @@ impl AskPanel {
                         Err(mpsc::TryRecvError::Disconnected) => {
                             *panel.busy.borrow_mut() = false;
                             panel.ask_btn.set_sensitive(true);
+                            panel.explain_btn.set_sensitive(true);
                             panel.set_status("Request cancelled.");
                             glib::ControlFlow::Break
                         }
@@ -562,5 +586,23 @@ mod tests {
     fn ignores_glob_inside_other_text() {
         // `??` must be its own token, not mid-word.
         assert!(extract_shell_ask_query("echo foo??bar", "??").is_none());
+    }
+}
+
+/// The question sent for Explain: what to explain, and the text itself.
+pub fn explain_prompt(command: Option<&str>, output: &str) -> String {
+    match command {
+        Some(command) => {
+            let output = if output.trim().is_empty() { "(no output)" } else { output };
+            format!(
+                "Explain what happened when I ran this command in my terminal. If it failed, \
+                 say why and how to fix it. The first line is my shell prompt followed by the \
+                 command.\n\nCommand:\n```\n{command}\n```\n\nOutput:\n```\n{output}\n```"
+            )
+        }
+        None => format!(
+            "Explain this text from my terminal. If it shows an error, say why and how to \
+             fix it.\n\n```\n{output}\n```"
+        ),
     }
 }

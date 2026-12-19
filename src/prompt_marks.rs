@@ -147,6 +147,50 @@ pub fn install(terminal: &Terminal) {
     });
 }
 
+/// Longest output sent with an explained command; the end is kept.
+const EXPLAIN_MAX_CHARS: usize = 6000;
+
+/// The most recent command line and its output (so far, if it is still
+/// running), as shown on screen. The command line includes the prompt.
+pub fn last_command(terminal: &Terminal) -> Option<(String, String)> {
+    let at_prompt = terminal_tab::shell_has_foreground(terminal);
+    let (_, cursor_row) = terminal.cursor_position();
+    let columns = terminal.column_count();
+    let (start, end) = with_marks(terminal, |pane| {
+        // At a prompt the command ends where that prompt starts.
+        let end = if at_prompt {
+            line_start(terminal, pane, cursor_row) - 1
+        } else {
+            cursor_row
+        };
+        let mark = pane
+            .marks
+            .iter()
+            .rev()
+            .find(|mark| mark.row <= end && mark.row >= pane.offset)
+            .filter(|mark| same_line(&row_text(terminal, mark.row), columns, mark))?;
+        Some((mark.row, end))
+    })?;
+    let (text, _) = terminal.text_range_format(Format::Text, start, 0, end, columns);
+    Some(split_command(&text?))
+}
+
+/// Split a block of screen text into its first line (the command) and the
+/// rest (the output), keeping only the end of very long output.
+fn split_command(text: &str) -> (String, String) {
+    let text = text.trim_end();
+    let (command, output) = text.split_once('\n').unwrap_or((text, ""));
+    let output = output.trim_matches('\n');
+    let chars = output.chars().count();
+    let output = if chars > EXPLAIN_MAX_CHARS {
+        let tail: String = output.chars().skip(chars - EXPLAIN_MAX_CHARS).collect();
+        format!("[…earlier output cut…]\n{tail}")
+    } else {
+        output.to_string()
+    };
+    (command.trim_end().to_string(), output)
+}
+
 /// Turn the separator lines on or off. Call `refresh` on open panes after.
 pub fn set_separators(enabled: bool) {
     SEPARATORS.with(|s| s.set(enabled));
@@ -592,6 +636,18 @@ mod tests {
             .collect();
         let found = reanchor_rows(&marks, &rows, 100, 80);
         assert_eq!(found, vec![mark(101, "$ ls"), mark(103, "$ ls")]);
+    }
+
+    #[test]
+    fn explained_text_splits_command_from_output_and_keeps_the_end() {
+        let (command, output) = split_command("$ make\nerror: oops\n\n");
+        assert_eq!(command, "$ make");
+        assert_eq!(output, "error: oops");
+        assert_eq!(split_command("$ true"), ("$ true".to_string(), String::new()));
+        let long = format!("$ seq\n{}", "x".repeat(EXPLAIN_MAX_CHARS + 10));
+        let (_, output) = split_command(&long);
+        assert!(output.starts_with("[…earlier output cut…]\n"));
+        assert_eq!(output.chars().filter(|&c| c == 'x').count(), EXPLAIN_MAX_CHARS);
     }
 
     #[test]
