@@ -32,6 +32,9 @@ pub struct TabLayout {
     /// Index of the focused pane, counting panes left to right / top to bottom.
     pub focused_pane: usize,
     pub root: Node,
+    /// A name the user gave the tab, shown instead of the terminal's title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +274,7 @@ mod tests {
                 TabLayout {
                     focused_pane: 0,
                     root: pane(Some(tmp)),
+                    title: Some("logs".into()),
                 },
                 TabLayout {
                     focused_pane: 1,
@@ -280,6 +284,7 @@ mod tests {
                         pane(None),
                         split(SplitDirection::Vertical, 0.5, pane(Some(tmp)), pane(None)),
                     ),
+                    title: None,
                 },
             ],
         );
@@ -324,10 +329,12 @@ mod tests {
                 TabLayout {
                     focused_pane: 0,
                     root: big,
+                    title: None,
                 },
                 TabLayout {
                     focused_pane: 0,
                     root: pane(None),
+                    title: None,
                 },
             ],
         );

@@ -147,6 +147,12 @@ pub fn install(terminal: &Terminal) {
     });
 }
 
+/// How many panes have marks stored (for leak tests).
+#[cfg(test)]
+pub fn pane_count() -> usize {
+    MARKS.with(|map| map.borrow().len())
+}
+
 /// Longest output sent with an explained command; the end is kept.
 const EXPLAIN_MAX_CHARS: usize = 6000;
 

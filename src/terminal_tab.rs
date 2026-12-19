@@ -322,41 +322,31 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
     });
 
     let (tx, rx) = std::sync::mpsc::channel::<BridgeEvent>();
-    let weak = terminal.downgrade();
-    let timer = glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
-        let Some(term) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                BridgeEvent::Clipboard(text) if !text.is_empty() => {
-                    offer_program_clipboard(&term, text);
-                }
-                BridgeEvent::Clipboard(_) => {}
-                BridgeEvent::CommandFinished(done) => notify_command_finished(&term, &done),
-            }
-        }
-        glib::ControlFlow::Continue
-    });
+    let sink = NEXT_SINK.replace(NEXT_SINK.get() + 1);
+    EVENT_SINKS.with(|sinks| sinks.borrow_mut().insert(sink, (terminal.downgrade(), rx)));
     match crate::pty_bridge::spawn(
         terminal,
         &shell,
         cwd.as_deref(),
         spawn.command.as_deref(),
         move |event| {
-            let _ = tx.send(event);
+            // Wake the main loop only when there is something to handle, so
+            // idle panes cost nothing.
+            if tx.send(event).is_ok() {
+                glib::MainContext::default().invoke(move || deliver_events(sink));
+            }
         },
     ) {
         Ok(handle) => {
             BRIDGES.with(|map| {
                 map.borrow_mut()
-                    .insert(terminal_key(terminal), (handle, timer));
+                    .insert(terminal_key(terminal), (handle, sink));
             });
             return;
         }
         Err(err) => {
             eprintln!("pty bridge unavailable, falling back to VTE spawn: {err}");
-            timer.remove();
+            EVENT_SINKS.with(|sinks| sinks.borrow_mut().remove(&sink));
         }
     }
 
@@ -455,8 +445,58 @@ thread_local! {
     static COMMAND_FINISHED: RefCell<Option<CommandFinishedHandler>> = const { RefCell::new(None) };
     static CLIPBOARD_POLICY: Cell<ClipboardWrite> = Cell::new(ClipboardWrite::Ask);
     static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
-    static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, glib::SourceId)>> =
+    /// Each running bridge, and the key of its entry in `EVENT_SINKS`.
+    static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, u64)>> =
         RefCell::new(HashMap::new());
+    /// Where each bridge's events wait for the main thread, by key.
+    static EVENT_SINKS: RefCell<HashMap<u64, (glib::WeakRef<Terminal>, std::sync::mpsc::Receiver<BridgeEvent>)>> =
+        RefCell::new(HashMap::new());
+    static NEXT_SINK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Handle the events a bridge has queued for its terminal.
+fn deliver_events(sink: u64) {
+    let (terminal, events) = EVENT_SINKS.with(|sinks| {
+        let mut sinks = sinks.borrow_mut();
+        let Some((weak, rx)) = sinks.get(&sink) else {
+            return (None, Vec::new());
+        };
+        let events: Vec<BridgeEvent> = rx.try_iter().collect();
+        let terminal = weak.upgrade();
+        if terminal.is_none() {
+            sinks.remove(&sink);
+        }
+        (terminal, events)
+    });
+    let Some(terminal) = terminal else {
+        return;
+    };
+    for event in events {
+        match event {
+            BridgeEvent::Clipboard(text) if !text.is_empty() => {
+                offer_program_clipboard(&terminal, text);
+            }
+            BridgeEvent::Clipboard(_) => {}
+            BridgeEvent::CommandFinished(done) => notify_command_finished(&terminal, &done),
+        }
+    }
+}
+
+/// What is stored for live terminals, for leak tests: bridges, event
+/// queues, copy state, and prompt marks.
+#[cfg(test)]
+fn registry_sizes() -> [usize; 4] {
+    [
+        BRIDGES.with(|m| m.borrow().len()),
+        EVENT_SINKS.with(|m| m.borrow().len()),
+        COPY_STATE.with(|m| m.borrow().len()),
+        crate::prompt_marks::pane_count(),
+    ]
+}
+
+#[cfg(test)]
+fn shell_pid(terminal: &Terminal) -> Option<u32> {
+    BRIDGES.with(|m| m.borrow().get(&terminal_key(terminal)).map(|(h, _)| h.pid()))
 }
 
 /// Whether the pane's shell, rather than a program it started, owns the
@@ -497,7 +537,7 @@ fn sync_bridge_size(terminal: &Terminal) {
 /// Resize the shell as soon as the terminal changes size.
 ///
 /// VTE resizes its own PTY during layout, but the shell sits behind the PTY
-/// bridge, which only checks the size when it wakes up (at most every 200 ms).
+/// bridge, which only checks the size when it wakes up (and sleeps while idle).
 /// VTE has no size-changed signal, so watch the frame clock's layout phase,
 /// which runs after every resize (window, split drag, Ask panel, font change)
 /// and not while idle, and nudge the bridge when rows or columns change.
@@ -537,9 +577,9 @@ fn install_resize_watch(terminal: &Terminal) {
 
 fn stop_bridge(terminal: &Terminal) {
     let old = BRIDGES.with(|map| map.borrow_mut().remove(&terminal_key(terminal)));
-    if let Some((handle, timer)) = old {
+    if let Some((handle, sink)) = old {
         handle.stop();
-        timer.remove();
+        EVENT_SINKS.with(|sinks| sinks.borrow_mut().remove(&sink));
     }
 }
 
@@ -996,6 +1036,74 @@ pub fn title_from_terminal(terminal: &Terminal) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod leaks {
+        use super::super::*;
+
+        /// Runs `until` through the main loop for up to `secs` seconds.
+        fn spin_until(secs: u64, until: impl Fn() -> bool) -> bool {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < end {
+                while glib::MainContext::default().iteration(false) {}
+                if until() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        }
+
+        /// Gone, or a zombie nobody will reap.
+        fn process_state(pid: u32) -> Option<char> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            stat.rsplit(')').next()?.trim_start().chars().next()
+        }
+
+        /// Closing a window with split panes frees every terminal, forgets
+        /// everything stored for them, and ends (and reaps) their shells. Needs a
+        /// display, so it is skipped without one (run it under xvfb-run).
+        #[test]
+        fn closing_panes_frees_terminals_and_ends_shells() {
+            if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                eprintln!("skipped: no display");
+                return;
+            }
+            gtk4::test_synced(|| {
+                let before = registry_sizes();
+                let settings = AppSettings::default();
+                let spawn = || SpawnOpts {
+                    working_directory: None,
+                    command: Some("sleep 60".into()),
+                };
+                let (left, left_node) = create_terminal_with(&settings, spawn());
+                let (right, right_node) = create_terminal_with(&settings, spawn());
+                let paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+                paned.set_start_child(Some(&left_node));
+                paned.set_end_child(Some(&right_node));
+                let window = gtk4::Window::new();
+                window.set_child(Some(&paned));
+                window.present();
+
+                let pids: Vec<u32> = [&left, &right].iter().filter_map(|t| shell_pid(t)).collect();
+                assert_eq!(pids.len(), 2, "both panes run behind the bridge");
+                assert!(spin_until(5, || pids.iter().all(|&p| process_state(p) == Some('S'))));
+                let after_open = registry_sizes();
+                assert!(after_open.iter().zip(before).all(|(a, b)| *a == b + 2), "{after_open:?}");
+
+                let weak = [left.downgrade(), right.downgrade()];
+                drop((left, right, left_node, right_node, paned));
+                window.destroy();
+                drop(window);
+
+                let freed = spin_until(5, || weak.iter().all(|w| w.upgrade().is_none()));
+                assert!(freed, "a closed terminal is still alive");
+                assert_eq!(registry_sizes(), before, "state left behind for closed terminals");
+                let ended = spin_until(5, || pids.iter().all(|&p| process_state(p).is_none()));
+                let states: Vec<_> = pids.iter().map(|&p| process_state(p)).collect();
+                assert!(ended, "shells still around after closing (state per pid: {states:?})");
+            });
+        }
+    }
+
     #[test]
     fn zoom_steps_stay_in_range_and_return_to_one() {
         use super::{zoomed_scale, ZOOM_MAX, ZOOM_MIN};

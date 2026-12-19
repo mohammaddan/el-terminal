@@ -11,16 +11,19 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Compositor backdrop blur when available (`ext-background-effect-v1`, or KWin blur)
 - Drag the window by grabbing empty space on the top bar
 - Pill-shaped tabs with accent status dots
+- Double-click a tab (or menu → Rename Tab…) to name it; the name is kept with the session. Clear the name to go back to the terminal's title
 
 **Terminal**
 - Multi-tab sessions (each pane has its own PTY / `$SHELL`)
 - Split panes within a tab (resizable; nestable)
+- Broadcast input (`Ctrl+Shift+B`): what you type or paste in one pane goes to every pane in the tab, e.g. to run the same commands on several servers. The panes get an amber frame, and a **Broadcasting** button in the title bar turns it off
+- Idle panes don't wake the CPU: nothing polls while the shell sits at a prompt
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
-- Right-click context menu: Copy, Paste, Select All, Find, New Tab, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
+- Right-click context menu: Copy, Paste, Select All, Find, Explain with Ask, New Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
 - A thin line above each prompt separates one command and its output from the next (**Settings → Terminal**). In zsh it gets a blank row to itself; in other shells it does too if your prompt starts with a blank line
-- The first tab of the first window opens with a short list of shortcuts (**Settings → Startup** turns it off)
+- The first tab of the first window opens with a short list of shortcuts (**Settings → Terminal → Startup** turns it off)
 - Jump between earlier commands in the scrollback with `Ctrl+Shift+↑` / `↓`. Each line you press Enter on at the shell prompt is remembered, so this works in any shell without setup; lines typed inside programs like vim or ssh aren't marked
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
@@ -62,6 +65,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Alt+Left` / `Right` / `Up` / `Down` | Focus pane in that direction |
 | `Ctrl+Shift+,` | Settings |
 | `Ctrl+Shift+/` | Toggle Ask panel |
+| `Ctrl+Shift+B` | Broadcast input to every pane in the tab (on/off) |
 | `Ctrl+Shift+E` | Explain the selected text, or the last command and its output, with Ask |
 | `Ctrl+Shift+Q` | Quit |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the focused pane in / out / reset |

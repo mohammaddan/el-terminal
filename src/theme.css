@@ -560,3 +560,33 @@ scrollbar.terminal-scrollbar:hover slider {
 scrollbar.terminal-scrollbar slider:active {
   background-color: alpha(@accent_blue, 0.75);
 }
+
+/* Broadcast input: every pane of the tab gets what you type */
+vte-terminal.broadcasting {
+  outline: 1px solid alpha(@warning, 0.7);
+  outline-offset: -1px;
+}
+
+.tab-pill.broadcasting {
+  box-shadow: inset 0 -2px 0 @warning;
+}
+
+.broadcast-btn {
+  background-image: none;
+  background-color: alpha(@warning, 0.18);
+  border: 1px solid alpha(@warning, 0.5);
+  border-radius: 6px;
+  box-shadow: none;
+  color: @warning;
+  padding: 0 8px;
+  min-height: 22px;
+  font-size: 12px;
+}
+
+.broadcast-btn:hover {
+  background-color: alpha(@warning, 0.28);
+}
+
+.tab-rename {
+  padding: 6px;
+}

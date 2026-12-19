@@ -224,6 +224,11 @@ impl BridgeHandle {
 
     /// Stop the thread. Dropping the bridge closes the shell's PTY master,
     /// which hangs up the shell.
+    #[cfg(test)]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub fn stop(&self) {
         let _ = write_all_fd(self.wake.as_raw_fd(), &[WAKE_STOP]);
     }
@@ -317,6 +322,7 @@ fn run_bridge(
     // reading from it but keeps running until everything already read has
     // been handed to VTE, so a command's last output is not lost.
     let mut shell_done = false;
+    let mut last_activity = Instant::now();
 
     loop {
         if shell_done && to_vte.is_empty() {
@@ -358,13 +364,21 @@ fn run_bridge(
             fds[1].events &= !libc::POLLIN;
         }
 
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 200) };
+        let timeout = poll_timeout(
+            shell_done || shell_foreground.load(Ordering::Relaxed),
+            last_activity.elapsed(),
+        );
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
+        }
+
+        if fds.iter().any(|fd| fd.revents != 0) {
+            last_activity = Instant::now();
         }
 
         if fds[2].revents != 0 {
@@ -437,6 +451,23 @@ fn run_bridge(
         }
     }
 }
+
+/// How long the relay may sleep, in ms (-1: until something happens).
+///
+/// A running program is checked every 200 ms, so the bridge sees it finish
+/// even when it prints nothing. At an idle prompt nothing can change without
+/// input or output waking the relay; the short grace period after activity
+/// catches a command that starts just after its Enter key was passed on.
+fn poll_timeout(shell_at_prompt: bool, since_activity: Duration) -> i32 {
+    if shell_at_prompt && since_activity >= IDLE_AFTER {
+        -1
+    } else {
+        200
+    }
+}
+
+/// Quiet time at a prompt after which the relay sleeps until woken.
+const IDLE_AFTER: Duration = Duration::from_secs(2);
 
 /// Read everything queued on the wake pipe. True when the bridge should stop:
 /// a stop byte, or every writer gone (EOF) or a broken pipe.
@@ -656,6 +687,13 @@ fn write_all_fd(fd: i32, buf: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_sleeps_only_at_a_quiet_prompt() {
+        assert_eq!(poll_timeout(true, Duration::from_secs(5)), -1);
+        assert_eq!(poll_timeout(true, Duration::from_millis(100)), 200);
+        assert_eq!(poll_timeout(false, Duration::from_secs(60)), 200);
+    }
 
     #[test]
     fn tracker_reports_a_command_once_with_its_duration() {

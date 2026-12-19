@@ -14,6 +14,8 @@ pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn()
     tab_section.append(Some("New Tab"), Some("win.new-tab"));
     tab_section.append(Some("Previous Tab"), Some("win.prev-tab"));
     tab_section.append(Some("Next Tab"), Some("win.next-tab"));
+    tab_section.append(Some("Rename Tab…"), Some("win.rename-tab"));
+    tab_section.append(Some("Broadcast Input to Panes"), Some("win.broadcast"));
     tab_section.append(Some("Close Tab"), Some("win.close-tab"));
     menu.append_section(None, &tab_section);
 

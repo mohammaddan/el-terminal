@@ -44,8 +44,56 @@ struct Tab {
     focused: Cell<u32>,
     pill: GtkBox,
     label: gtk4::Label,
+    /// A name the user gave the tab. While set, the terminal's title is not shown.
+    custom_title: RefCell<Option<String>>,
+    /// Typing in one pane of this tab types in all of them.
+    broadcast: Cell<bool>,
     /// When this tab last sent a desktop notification, to pace bells.
     last_notified: Cell<Option<Instant>>,
+}
+
+impl Tab {
+    /// Show the terminal's title, unless the user named the tab.
+    fn show_title(&self, terminal_title: &str) {
+        if self.custom_title.borrow().is_none() {
+            self.label.set_text(terminal_title);
+        }
+    }
+
+    /// Mark the tab and its panes while it broadcasts.
+    fn show_broadcast(&self) {
+        let on = self.broadcast.get();
+        let mark = |widget: &Widget| {
+            if on {
+                widget.add_css_class("broadcasting");
+            } else {
+                widget.remove_css_class("broadcasting");
+            }
+        };
+        mark(self.pill.upcast_ref());
+        for pane in &self.panes {
+            mark(pane.terminal.upcast_ref());
+        }
+    }
+
+    /// Name the tab, or with an empty name go back to the terminal's title.
+    fn rename(&self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            *self.custom_title.borrow_mut() = None;
+            let terminal = self
+                .panes
+                .iter()
+                .find(|p| p.id == self.focused.get())
+                .map(|p| terminal_tab::title_from_terminal(&p.terminal))
+                .unwrap_or_else(terminal_tab::default_title);
+            self.label.set_text(&terminal);
+        } else {
+            *self.custom_title.borrow_mut() = Some(name.to_string());
+            self.label.set_text(name);
+        }
+        self.pill.set_tooltip_text(self.custom_title.borrow().as_deref());
+    }
 }
 
 /// A bell this soon after the tab's last notification sends no new one, so a
@@ -67,6 +115,8 @@ struct AppState {
     chrome: ChromeBackground,
     style_provider: CssProvider,
     ask_panel: RefCell<Option<Rc<AskPanel>>>,
+    /// Shown in the title bar while the active tab broadcasts; click to stop.
+    broadcast_btn: gtk4::Button,
     search_bar: RefCell<Option<Rc<SearchBar>>>,
     /// Held while this window is open, so other launches know it is running.
     _instance_lock: Option<session::InstanceLock>,
@@ -126,6 +176,14 @@ pub fn build_ui(app: &Application) {
 
     let new_tab_btn = tab_bar::build_new_tab_button();
     let ask_btn = ask::build_ask_button();
+    let broadcast_btn = gtk4::Button::with_label("Broadcasting");
+    broadcast_btn.add_css_class("broadcast-btn");
+    broadcast_btn.set_tooltip_text(Some(
+        "Typing goes to every pane in this tab. Click or press Ctrl+Shift+B to stop.",
+    ));
+    broadcast_btn.set_focus_on_click(false);
+    broadcast_btn.set_visible(false);
+    broadcast_btn.set_action_name(Some("win.broadcast"));
     let menu_btn = tab_bar::build_menu_button();
     let status_dot = tab_bar::build_status_dot();
     let (window_controls, minimize_btn, maximize_btn, close_win_btn) =
@@ -133,6 +191,7 @@ pub fn build_ui(app: &Application) {
 
     let chrome_actions = GtkBox::new(Orientation::Horizontal, 6);
     chrome_actions.set_valign(gtk4::Align::Center);
+    chrome_actions.append(&broadcast_btn);
     chrome_actions.append(&new_tab_btn);
     chrome_actions.append(&ask_btn);
     chrome_actions.append(&menu_btn);
@@ -209,6 +268,7 @@ pub fn build_ui(app: &Application) {
         chrome: chrome_bg,
         style_provider,
         ask_panel: RefCell::new(Some(ask_panel.clone())),
+        broadcast_btn: broadcast_btn.clone(),
         search_bar: RefCell::new(None),
         _instance_lock: instance_lock,
         notification_ids: RefCell::new(HashMap::new()),
@@ -447,7 +507,11 @@ fn save_session(state: &AppState) {
                 .find(|p| p.id == focused)
                 .and_then(|p| terminals.iter().position(|t| *t == p.terminal))
                 .unwrap_or(0);
-            TabLayout { focused_pane, root }
+            TabLayout {
+                focused_pane,
+                root,
+                title: tab.custom_title.borrow().clone(),
+            }
         })
         .collect();
     if tabs.is_empty() {
@@ -741,6 +805,8 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Previous Tab"), Some("win.prev-tab"));
     menu.append(Some("Next Tab"), Some("win.next-tab"));
     menu.append(Some("Close Tab"), Some("win.close-tab"));
+    menu.append(Some("Rename Tab…"), Some("win.rename-tab"));
+    menu.append(Some("Broadcast Input to Panes"), Some("win.broadcast"));
     menu.append(Some("Split Right"), Some("win.split-right"));
     menu.append(Some("Split Down"), Some("win.split-down"));
     menu.append(Some("Find…"), Some("win.find"));
@@ -792,6 +858,27 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         move |_, _| toggle_ask(&state)
     ));
     state.window.add_action(&ask_action);
+
+    let rename_action = gio::SimpleAction::new("rename-tab", None);
+    rename_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| {
+            let name = state.tabs.borrow().get(state.active.get()).map(|t| t.name.clone());
+            if let Some(name) = name {
+                rename_tab(&state, &name);
+            }
+        }
+    ));
+    state.window.add_action(&rename_action);
+
+    let broadcast_action = gio::SimpleAction::new("broadcast", None);
+    broadcast_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| toggle_broadcast(&state)
+    ));
+    state.window.add_action(&broadcast_action);
 
     let explain_action = gio::SimpleAction::new("explain", None);
     explain_action.connect_activate(clone!(
@@ -949,6 +1036,7 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
     app.set_accels_for_action("win.settings", &["<Control><Shift>comma"]);
     app.set_accels_for_action("win.ask", &["<Control><Shift>slash"]);
     app.set_accels_for_action("win.find", &["<Control><Shift>f"]);
+    app.set_accels_for_action("win.broadcast", &["<Control><Shift>b"]);
     app.set_accels_for_action("win.prev-tab", &["<Control>Page_Up", "<Control>KP_Page_Up"]);
     app.set_accels_for_action(
         "win.next-tab",
@@ -1236,7 +1324,7 @@ fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
             state,
             #[strong]
             name,
-            move |gesture, _, x, y| {
+            move |gesture, n_press, x, y| {
                 // Don't switch when clicking the close button.
                 if let Some(widget) = gesture.widget() {
                     if let Some(picked) = widget.pick(x, y, gtk4::PickFlags::DEFAULT) {
@@ -1253,6 +1341,9 @@ fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
                     }
                 }
                 select_tab_by_name(&state, &name);
+                if n_press == 2 {
+                    rename_tab(&state, &name);
+                }
             }
         ));
         pill.add_controller(click);
@@ -1271,8 +1362,15 @@ fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
         focused: Cell::new(focused_id),
         pill,
         label,
+        custom_title: RefCell::new(None),
+        broadcast: Cell::new(false),
         last_notified: Cell::new(None),
     });
+    if let Some(title) = layout.and_then(|l| l.title.as_deref()) {
+        if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == name) {
+            tab.rename(title);
+        }
+    }
 
     update_tabs_visibility(state);
     select_tab_by_name(state, &name);
@@ -1340,6 +1438,7 @@ fn new_paned(orientation: Orientation) -> Paned {
 
 fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Terminal) {
     terminal_links::wire_clicks(terminal, &state.window);
+    wire_broadcast(state, terminal);
 
     context_menu::attach_context_menu(
         terminal,
@@ -1379,7 +1478,7 @@ fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Term
             let tabs = s.tabs.borrow();
             if let Some(tab) = tabs.iter().find(|t| t.name == name_c) {
                 if tab.focused.get() == pid {
-                    tab.label.set_text(&title);
+                    tab.show_title(&title);
                 }
             }
         });
@@ -1494,7 +1593,7 @@ fn focus_pane_terminal(state: &AppState, terminal: &Terminal) {
             tab.focused.set(pane.id);
             let name = tab.name.clone();
             let title = terminal_tab::title_from_terminal(terminal);
-            tab.label.set_text(&title);
+            tab.show_title(&title);
             drop(tabs);
             if state.active.get() != i {
                 select_tab_by_name(state, &name);
@@ -1504,6 +1603,144 @@ fn focus_pane_terminal(state: &AppState, terminal: &Terminal) {
     }
 }
 
+thread_local! {
+    /// The terminal handling a key press right now, so its input can be told
+    /// apart from replies the terminal sends by itself.
+    static TYPING_IN: RefCell<Option<glib::WeakRef<Terminal>>> = const { RefCell::new(None) };
+    /// Set while copying input to other panes, so the copies aren't copied again.
+    static BROADCASTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Turn broadcast input on or off for the active tab.
+fn toggle_broadcast(state: &AppState) {
+    let tabs = state.tabs.borrow();
+    let Some(tab) = tabs.get(state.active.get()) else {
+        return;
+    };
+    tab.broadcast.set(!tab.broadcast.get());
+    tab.show_broadcast();
+    state.broadcast_btn.set_visible(tab.broadcast.get());
+}
+
+/// Copy what is typed or pasted in `terminal` to the other panes of its tab
+/// while that tab broadcasts.
+fn wire_broadcast(state: &Rc<AppState>, terminal: &Terminal) {
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    keys.connect_key_pressed(|controller, _, _, _| {
+        if let Some(term) = controller.widget().and_downcast::<Terminal>() {
+            TYPING_IN.with(|t| *t.borrow_mut() = Some(term.downgrade()));
+            // VTE sends the key's bytes before this idle runs.
+            glib::idle_add_local_once(|| TYPING_IN.with(|t| *t.borrow_mut() = None));
+        }
+        glib::Propagation::Proceed
+    });
+    terminal.add_controller(keys);
+
+    let state = Rc::downgrade(state);
+    terminal.connect_commit(move |terminal, text, _| {
+        if BROADCASTING.get() {
+            return;
+        }
+        let typing = TYPING_IN.with(|t| {
+            t.borrow().as_ref().and_then(|w| w.upgrade()).as_ref() == Some(terminal)
+        });
+        if !is_user_input(text, typing) {
+            return;
+        }
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let others: Vec<Terminal> = state
+            .tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.broadcast.get() && tab.panes.iter().any(|p| p.terminal == *terminal))
+            .map(|tab| {
+                tab.panes
+                    .iter()
+                    .map(|p| p.terminal.clone())
+                    .filter(|t| t != terminal)
+                    .collect()
+            })
+            .unwrap_or_default();
+        BROADCASTING.set(true);
+        for other in others {
+            other.feed_child(text.as_bytes());
+        }
+        BROADCASTING.set(false);
+    });
+}
+
+/// Whether bytes a terminal sends to its program came from the user. The
+/// terminal also answers queries on its own (cursor position, colors,
+/// focus changes); those all start with ESC and arrive outside a key press.
+/// Pastes arrive later than the key press, but never start with ESC except
+/// as a bracketed paste.
+fn is_user_input(text: &str, during_key_press: bool) -> bool {
+    if text == "\x1b[I" || text == "\x1b[O" {
+        return false;
+    }
+    during_key_press || !text.starts_with('\x1b') || text.starts_with("\x1b[200~")
+}
+
+/// Ask for a new name for a tab, in a small box under its pill. Enter keeps
+/// the name; an empty name goes back to the terminal's title.
+fn rename_tab(state: &Rc<AppState>, tab_name: &str) {
+    let (pill, current) = {
+        let tabs = state.tabs.borrow();
+        let Some(tab) = tabs.iter().find(|t| t.name == tab_name) else {
+            return;
+        };
+        (tab.pill.clone(), tab.label.text().to_string())
+    };
+    let entry = gtk4::Entry::new();
+    entry.set_text(&current);
+    entry.set_placeholder_text(Some("Empty: use the terminal title"));
+    entry.set_width_chars(24);
+    let popover = gtk4::Popover::new();
+    popover.add_css_class("tab-rename");
+    popover.set_child(Some(&entry));
+    // With a single tab the tab strip is hidden, so open over the terminal.
+    match active_terminal(state).filter(|_| !pill.is_mapped()) {
+        Some(term) => {
+            popover.set_parent(&term);
+            popover.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(term.width() / 2, 0, 1, 1)));
+        }
+        None => popover.set_parent(&pill),
+    }
+    entry.connect_activate(clone!(
+        #[strong]
+        state,
+        #[weak]
+        popover,
+        #[to_owned]
+        tab_name,
+        move |entry| {
+            if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == tab_name) {
+                tab.rename(&entry.text());
+            }
+            save_session(&state);
+            popover.popdown();
+        }
+    ));
+    popover.connect_closed(clone!(
+        #[strong]
+        state,
+        move |popover| {
+            let popover = popover.clone();
+            // Unparent after the close finishes, then give the terminal focus back.
+            glib::idle_add_local_once(move || popover.unparent());
+            if let Some(term) = active_terminal(&state) {
+                term.grab_focus();
+            }
+        }
+    ));
+    popover.popup();
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
 fn focus_pane_in_tab(state: &AppState, tab_name: &str, pane_id: u32) {
     let tabs = state.tabs.borrow();
     let Some(tab) = tabs.iter().find(|t| t.name == tab_name) else {
@@ -1511,8 +1748,7 @@ fn focus_pane_in_tab(state: &AppState, tab_name: &str, pane_id: u32) {
     };
     tab.focused.set(pane_id);
     if let Some(pane) = tab.panes.iter().find(|p| p.id == pane_id) {
-        tab.label
-            .set_text(&terminal_tab::title_from_terminal(&pane.terminal));
+        tab.show_title(&terminal_tab::title_from_terminal(&pane.terminal));
     }
 }
 
@@ -1530,6 +1766,9 @@ fn select_tab_by_name(state: &AppState, name: &str) {
     }
     state.stack.set_visible_child_name(name);
     state.active.set(index);
+    state
+        .broadcast_btn
+        .set_visible(tabs.get(index).is_some_and(|t| t.broadcast.get()));
     if let Some(tab) = tabs.get(index) {
         tab.pill.remove_css_class("attention");
     }
@@ -1685,6 +1924,7 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
             terminal: new_terminal.clone(),
         });
         tab.focused.set(new_pane_id);
+        tab.show_broadcast();
     }
 
     let _ = pane_id;
@@ -1832,7 +2072,7 @@ fn close_pane_by_id(state: &Rc<AppState>, tab_name: &str, pane_id: u32) {
     if let Some(term) = next_focus {
         let title = terminal_tab::title_from_terminal(&term);
         if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == tab_name) {
-            tab.label.set_text(&title);
+            tab.show_title(&title);
         }
         term.grab_focus();
     }
@@ -1948,6 +2188,18 @@ fn close_active_tab(state: &Rc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcast_copies_typing_and_pastes_but_not_terminal_replies() {
+        assert!(is_user_input("a", true));
+        assert!(is_user_input("\x1b[A", true));
+        assert!(is_user_input("ls\r", false));
+        assert!(is_user_input("\x1b[200~xyz\x1b[201~", false));
+        assert!(!is_user_input("\x1b[8;41R", false));
+        assert!(!is_user_input("\x1b]11;rgb:0d0e/0f1a/122c\x07", false));
+        assert!(!is_user_input("\x1b[I", true));
+        assert!(!is_user_input("\x1b[O", false));
+    }
 
     #[test]
     fn bells_are_paced_after_a_notification() {
