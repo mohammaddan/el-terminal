@@ -17,12 +17,13 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Multi-tab sessions (each pane has its own PTY / `$SHELL`)
 - Split panes within a tab (resizable; nestable)
 - Broadcast input (`Ctrl+Shift+B`): what you type or paste in one pane goes to every pane in the tab, e.g. to run the same commands on several servers. The panes get an amber frame, and a **Broadcasting** button in the title bar turns it off
+- Command palette (`Ctrl+Shift+P`): search every action by name and see its shortcut
 - Idle panes don't wake the CPU: nothing polls while the shell sits at a prompt
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
-- Right-click context menu: Copy, Paste, Select All, Find, Explain with Ask, New Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
+- Right-click context menu: Copy, Paste, Select All, Find, Copy Command Output, Explain with Ask (both for the command you right-clicked), New Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
-- A thin line above each prompt separates one command and its output from the next (**Settings → Terminal**). In zsh it gets a blank row to itself; in other shells it does too if your prompt starts with a blank line
+- A thin line above each prompt separates one command and its output from the next (**Settings → Terminal**). In zsh it gets a blank row to itself, and goes above the first line of a two-line prompt; in other shells it does too if your prompt starts with a blank line
 - The first tab of the first window opens with a short list of shortcuts (**Settings → Terminal → Startup** turns it off)
 - Jump between earlier commands in the scrollback with `Ctrl+Shift+↑` / `↓`. Each line you press Enter on at the shell prompt is remembered, so this works in any shell without setup; lines typed inside programs like vim or ssh aren't marked
 
@@ -40,6 +41,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 
 **Ask AI**
 - Side panel (toolbar **Ask** or `Ctrl+Shift+/`): prompt → reply; **Apply** / **Run** only on shell code blocks
+- Replies appear as they are written (streamed), then get their Apply/Run buttons when complete
 - **Explain** (`Ctrl+Shift+E`, the right-click menu, or the panel's button): sends the last command and its output (or the selected text) to Ask and asks what went wrong. It always sends that text, even when terminal context sharing is off
 - In-shell: type `?? your question` (or your configured prefix) and press Enter — the answer prints in the terminal below the command (panel stays closed)
 - Terminal context (cwd, title, recent output) is sent only when **Share terminal context** is enabled; the Ask panel / in-shell output shows when sharing is active
@@ -65,6 +67,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Alt+Left` / `Right` / `Up` / `Down` | Focus pane in that direction |
 | `Ctrl+Shift+,` | Settings |
 | `Ctrl+Shift+/` | Toggle Ask panel |
+| `Ctrl+Shift+P` | Command palette |
 | `Ctrl+Shift+B` | Broadcast input to every pane in the tab (on/off) |
 | `Ctrl+Shift+E` | Explain the selected text, or the last command and its output, with Ask |
 | `Ctrl+Shift+Q` | Quit |

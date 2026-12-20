@@ -22,6 +22,9 @@ pub struct PromptGap {
     tail: [u8; 4],
     /// Nothing but the prompt is on screen: it needs no gap above it.
     fresh: bool,
+    /// Line breaks in the latest prompt, counted until typing starts.
+    prompt_breaks: usize,
+    counting: bool,
 }
 
 impl Default for PromptGap {
@@ -31,6 +34,8 @@ impl Default for PromptGap {
             matched: 0,
             tail: [0; 4],
             fresh: true,
+            prompt_breaks: 0,
+            counting: false,
         }
     }
 }
@@ -49,7 +54,26 @@ impl PromptGap {
                     out.extend_from_slice(b"\x1b[K\r\n");
                 }
                 self.fresh = false;
+                self.counting = true;
+                self.prompt_breaks = 0;
+            } else if byte == b'\n' && self.counting {
+                self.prompt_breaks += 1;
             }
+        }
+    }
+
+    /// The user started typing at the prompt: it is complete.
+    pub fn input_started(&mut self) {
+        self.counting = false;
+    }
+
+    /// Lines the latest zsh prompt takes, or 1 when that isn't known: no zsh
+    /// prompt seen yet, or more line breaks than any prompt has (output
+    /// printed at an idle prompt).
+    pub fn prompt_lines(&self) -> usize {
+        match self.prompt_breaks {
+            breaks @ 0..=3 => breaks + 1,
+            _ => 1,
         }
     }
 
@@ -108,6 +132,21 @@ mod tests {
             run(&mut gap, &format!("\r\n{mark}$ "), false),
             format!("\r\n{mark}$ ")
         );
+    }
+
+    #[test]
+    fn counts_the_lines_of_a_prompt_until_typing_starts() {
+        let mut gap = PromptGap::default();
+        assert_eq!(gap.prompt_lines(), 1);
+        run(&mut gap, &format!("out\r\n{}~/src main\r\n❯ ", prompt(60)), true);
+        assert_eq!(gap.prompt_lines(), 2);
+        gap.input_started();
+        run(&mut gap, "ls\r\nfile\r\n", true);
+        assert_eq!(gap.prompt_lines(), 2, "output after typing doesn't count");
+        run(&mut gap, &format!("{}$ ", prompt(60)), true);
+        assert_eq!(gap.prompt_lines(), 1);
+        run(&mut gap, "\r\n\r\n\r\n\r\n", true);
+        assert_eq!(gap.prompt_lines(), 1, "too many breaks for a prompt");
     }
 
     #[test]

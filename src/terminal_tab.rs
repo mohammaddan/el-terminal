@@ -509,6 +509,15 @@ pub fn shell_has_foreground(terminal: &Terminal) -> bool {
     })
 }
 
+/// How many lines the pane's shell prompt takes (1 unless zsh shows more).
+pub fn prompt_lines(terminal: &Terminal) -> i64 {
+    BRIDGES.with(|map| {
+        map.borrow()
+            .get(&terminal_key(terminal))
+            .map_or(1, |(handle, _)| handle.prompt_lines() as i64)
+    })
+}
+
 /// The directory the pane's shell is in, if it is known to be local.
 ///
 /// Reads the shell's real cwd when it runs behind the PTY bridge; otherwise
@@ -867,6 +876,11 @@ fn recall_clipboard(terminal: &Terminal) -> Option<String> {
         let (text, at) = state.last_text.take()?;
         (at.elapsed() <= RECALL_WINDOW).then_some(text)
     })
+}
+
+/// Put `text` on the clipboard (the user's own copy, so no policy applies).
+pub fn copy_to_clipboard(terminal: &Terminal, text: &str) {
+    set_clipboard_text(terminal, text);
 }
 
 fn set_clipboard_text(terminal: &Terminal, text: &str) {

@@ -3,6 +3,7 @@ use crate::chrome::{self, ChromeBackground};
 use crate::context_menu;
 use crate::launch;
 use crate::notify;
+use crate::palette;
 use crate::prompt_marks;
 use crate::pty_bridge::FinishedCommand;
 use crate::search_bar::SearchBar;
@@ -118,6 +119,7 @@ struct AppState {
     /// Shown in the title bar while the active tab broadcasts; click to stop.
     broadcast_btn: gtk4::Button,
     search_bar: RefCell<Option<Rc<SearchBar>>>,
+    palette: RefCell<Option<Rc<palette::Palette>>>,
     /// Held while this window is open, so other launches know it is running.
     _instance_lock: Option<session::InstanceLock>,
     /// Desktop notification id per tab name, to update or close it.
@@ -270,6 +272,7 @@ pub fn build_ui(app: &Application) {
         ask_panel: RefCell::new(Some(ask_panel.clone())),
         broadcast_btn: broadcast_btn.clone(),
         search_bar: RefCell::new(None),
+        palette: RefCell::new(None),
         _instance_lock: instance_lock,
         notification_ids: RefCell::new(HashMap::new()),
         pending_command: RefCell::new(launch_opts.command),
@@ -285,6 +288,10 @@ pub fn build_ui(app: &Application) {
     };
     terminal_overlay.add_overlay(search_bar.widget());
     *state.search_bar.borrow_mut() = Some(search_bar);
+
+    let command_palette = palette::Palette::build(&state.window);
+    terminal_overlay.add_overlay(command_palette.widget());
+    *state.palette.borrow_mut() = Some(command_palette);
 
     AskPanel::connect_ask(
         &ask_panel,
@@ -308,7 +315,7 @@ pub fn build_ui(app: &Application) {
     ask_panel.explain_button().connect_clicked(clone!(
         #[strong]
         state,
-        move |_| explain(&state)
+        move |_| explain(&state, Which::Last)
     ));
 
     install_drag(&top_bar, &state.window);
@@ -812,6 +819,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Find…"), Some("win.find"));
     menu.append(Some("Ask…"), Some("win.ask"));
     menu.append(Some("Explain Last Command"), Some("win.explain"));
+    menu.append(Some("Command Palette…"), Some("win.palette"));
     menu.append(Some("Settings…"), Some("win.settings"));
     menu.append(Some("Quit"), Some("win.quit"));
 
@@ -884,13 +892,82 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     explain_action.connect_activate(clone!(
         #[strong]
         state,
-        move |_, _| explain(&state)
+        move |_, _| explain(&state, Which::Last)
     ));
     state.window.add_action(&explain_action);
+
+    let explain_here = gio::SimpleAction::new("explain-here", None);
+    explain_here.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| explain(&state, Which::Clicked)
+    ));
+    state.window.add_action(&explain_here);
+
+    for (name, which) in [("copy-output", Which::Last), ("copy-output-here", Which::Clicked)] {
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(clone!(
+            #[strong]
+            state,
+            move |_, _| copy_output(&state, which)
+        ));
+        state.window.add_action(&action);
+    }
+
+    let palette_action = gio::SimpleAction::new("palette", None);
+    palette_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| {
+            if let Some(palette) = state.palette.borrow().as_ref() {
+                palette.toggle();
+            }
+        }
+    ));
+    state.window.add_action(&palette_action);
+
+    let focus_action = gio::SimpleAction::new("focus-active", None);
+    focus_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| {
+            if let Some(term) = active_terminal(&state) {
+                term.grab_focus();
+            }
+        }
+    ));
+    state.window.add_action(&focus_action);
 }
 
 /// Ask to explain the selected text, or else the last command and its output.
-fn explain(state: &Rc<AppState>) {
+/// Which command an action on a command's section applies to.
+#[derive(Clone, Copy)]
+enum Which {
+    /// The newest one.
+    Last,
+    /// The one last right-clicked.
+    Clicked,
+}
+
+fn command_text(term: &Terminal, which: Which, max_chars: usize) -> Option<(String, String)> {
+    match which {
+        Which::Last => prompt_marks::last_command(term, max_chars),
+        Which::Clicked => prompt_marks::clicked_command(term, max_chars),
+    }
+}
+
+/// Copy a command's output (without the command line) to the clipboard.
+fn copy_output(state: &AppState, which: Which) {
+    let Some(term) = active_terminal(state) else {
+        return;
+    };
+    match command_text(&term, which, usize::MAX) {
+        Some((_, output)) if !output.is_empty() => terminal_tab::copy_to_clipboard(&term, &output),
+        _ => term.error_bell(),
+    }
+}
+
+fn explain(state: &Rc<AppState>, which: Which) {
     let Some(panel) = state.ask_panel.borrow().clone() else {
         return;
     };
@@ -905,7 +982,7 @@ fn explain(state: &Rc<AppState>) {
         .filter(|text| !text.is_empty());
     let prompt = match selected {
         Some(text) => ask::explain_prompt(None, &text),
-        None => match prompt_marks::last_command(&term) {
+        None => match command_text(&term, which, prompt_marks::EXPLAIN_MAX_CHARS) {
             Some((command, output)) => ask::explain_prompt(Some(&command), &output),
             None => {
                 panel.notify("No command to explain yet: run one, or select some text first.");
@@ -1037,6 +1114,7 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
     app.set_accels_for_action("win.ask", &["<Control><Shift>slash"]);
     app.set_accels_for_action("win.find", &["<Control><Shift>f"]);
     app.set_accels_for_action("win.broadcast", &["<Control><Shift>b"]);
+    app.set_accels_for_action("win.palette", &["<Control><Shift>p"]);
     app.set_accels_for_action("win.prev-tab", &["<Control>Page_Up", "<Control>KP_Page_Up"]);
     app.set_accels_for_action(
         "win.next-tab",
@@ -1177,7 +1255,7 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
                     glib::Propagation::Stop
                 }
                 Key::e | Key::E => {
-                    explain(&state);
+                    explain(&state, Which::Last);
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,
@@ -1447,7 +1525,10 @@ fn wire_pane(state: &Rc<AppState>, tab_name: &str, pane_id: u32, terminal: &Term
             state,
             #[weak]
             terminal,
-            move || focus_pane_terminal(&state, &terminal)
+            move |_, y| {
+                focus_pane_terminal(&state, &terminal);
+                prompt_marks::remember_click(&terminal, y);
+            }
         ),
     );
 

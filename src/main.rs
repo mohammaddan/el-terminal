@@ -8,6 +8,7 @@ mod launch;
 mod llm;
 mod notify;
 mod osc52;
+mod palette;
 mod prompt_gap;
 mod prompt_marks;
 mod pty_bridge;

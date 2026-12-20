@@ -590,3 +590,44 @@ vte-terminal.broadcasting {
 .tab-rename {
   padding: 6px;
 }
+
+/* Command palette (Ctrl+Shift+P) */
+.palette {
+  background-color: @popover_bg;
+  border: 1px solid @border_subtle;
+  border-radius: 10px;
+  padding: 8px;
+  box-shadow: 0 8px 24px alpha(black, 0.35);
+}
+
+.palette-entry {
+  min-height: 32px;
+}
+
+.palette-list,
+.palette-list row {
+  background: transparent;
+}
+
+.palette-list row {
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: @fg_primary;
+}
+
+.palette-list row:selected {
+  background-color: alpha(@accent_green, 0.18);
+}
+
+.palette-list row:hover:not(:selected) {
+  background-color: alpha(@fg_primary, 0.06);
+}
+
+.palette-shortcut {
+  color: @fg_muted;
+  font-size: 12px;
+}
+
+.ask-streaming {
+  color: @fg_primary;
+}

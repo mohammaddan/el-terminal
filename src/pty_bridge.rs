@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -206,6 +206,8 @@ pub struct BridgeHandle {
     pid: u32,
     /// Whether the shell itself, not a command it started, owns the terminal.
     shell_foreground: Arc<AtomicBool>,
+    /// Lines in the latest zsh prompt (1 when unknown).
+    prompt_lines: Arc<AtomicUsize>,
 }
 
 impl BridgeHandle {
@@ -220,6 +222,12 @@ impl BridgeHandle {
     /// command it started holds the terminal, as of the bridge's last pass.
     pub fn shell_has_foreground(&self) -> bool {
         self.shell_foreground.load(Ordering::Relaxed)
+    }
+
+    /// How many lines the shell's latest prompt takes: more than 1 for a
+    /// two-line prompt. Known for zsh only; 1 otherwise.
+    pub fn prompt_lines(&self) -> usize {
+        self.prompt_lines.load(Ordering::Relaxed).max(1)
     }
 
     /// Stop the thread. Dropping the bridge closes the shell's PTY master,
@@ -275,6 +283,8 @@ pub fn spawn(
 
     let shell_foreground = Arc::new(AtomicBool::new(false));
     let foreground_flag = shell_foreground.clone();
+    let prompt_lines = Arc::new(AtomicUsize::new(1));
+    let prompt_lines_flag = prompt_lines.clone();
     let wake_destroy = wake_w.clone();
     terminal.connect_destroy(move |_| {
         let _ = write_all_fd(wake_destroy.as_raw_fd(), &[WAKE_STOP]);
@@ -290,6 +300,7 @@ pub fn spawn(
                 wake_r,
                 pid as i32,
                 &foreground_flag,
+                &prompt_lines_flag,
                 on_event,
             );
         })
@@ -299,6 +310,7 @@ pub fn spawn(
         wake: wake_w,
         pid,
         shell_foreground,
+        prompt_lines,
     })
 }
 
@@ -309,6 +321,7 @@ fn run_bridge(
     wake_r: OwnedFd,
     shell_pid: i32,
     shell_foreground: &AtomicBool,
+    prompt_lines: &AtomicUsize,
     on_event: impl Fn(BridgeEvent),
 ) {
     let mut commands = CommandTracker::new(shell_pid);
@@ -409,6 +422,7 @@ fn run_bridge(
                         && foreground_pgrp(shell_master.as_raw_fd()) == shell_pid;
                     let columns = usize::from(last_winsize.1);
                     gap.copy(&scratch[..n], columns, enabled, &mut to_vte);
+                    prompt_lines.store(gap.prompt_lines(), Ordering::Relaxed);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -418,7 +432,11 @@ fn run_bridge(
         if fds[1].revents & libc::POLLIN != 0 {
             match read_fd(vte_slave.as_raw_fd(), &mut scratch) {
                 Ok(0) => break,
-                Ok(n) => to_shell.extend_from_slice(&scratch[..n]),
+                Ok(n) => {
+                    // Typing ends the prompt.
+                    gap.input_started();
+                    to_shell.extend_from_slice(&scratch[..n]);
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => break,
@@ -787,7 +805,7 @@ mod tests {
         let foreground = Arc::new(AtomicBool::new(false));
         let flag = foreground.clone();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, &flag, move |event| {
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, &flag, &AtomicUsize::new(1), move |event| {
                 let _ = tx.send(event);
             });
         });
@@ -850,12 +868,13 @@ mod tests {
         let (wake_r, wake_w) = os_pipe().unwrap();
         set_nonblock(wake_r.as_raw_fd()).unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), |_| {});
         });
         let handle = BridgeHandle {
             wake: Arc::new(wake_w),
             pid: std::process::id(),
             shell_foreground: Arc::new(AtomicBool::new(false)),
+            prompt_lines: Arc::new(AtomicUsize::new(1)),
         };
 
         let wait_for = |want: (u16, u16)| {
@@ -898,7 +917,7 @@ mod tests {
 
         let (wake_r, _wake_w) = os_pipe().unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), |_| {});
         });
         bridge.join().unwrap();
 

@@ -59,6 +59,15 @@ struct Mark {
     text: String,
     /// Terminal width when marked; a full-width text may have wrapped.
     columns: i64,
+    /// Rows of prompt above the command line (1 for a two-line prompt).
+    prompt_rows: i64,
+}
+
+impl Mark {
+    /// First row of the prompt this command was typed at.
+    fn top(&self) -> i64 {
+        self.row - self.prompt_rows
+    }
 }
 
 #[derive(Default)]
@@ -78,6 +87,8 @@ struct PaneMarks {
     area: glib::WeakRef<DrawingArea>,
     lines: Rc<RefCell<Vec<i32>>>,
     reanchor_timer: Option<glib::SourceId>,
+    /// Absolute row last right-clicked, for the context menu's actions.
+    clicked_row: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -154,42 +165,76 @@ pub fn pane_count() -> usize {
 }
 
 /// Longest output sent with an explained command; the end is kept.
-const EXPLAIN_MAX_CHARS: usize = 6000;
+pub const EXPLAIN_MAX_CHARS: usize = 6000;
 
 /// The most recent command line and its output (so far, if it is still
 /// running), as shown on screen. The command line includes the prompt.
-pub fn last_command(terminal: &Terminal) -> Option<(String, String)> {
+/// Output past `max_chars` is cut from the start.
+pub fn last_command(terminal: &Terminal, max_chars: usize) -> Option<(String, String)> {
+    command_at(terminal, None, max_chars)
+}
+
+/// Like `last_command`, for the command whose section was last right-clicked.
+pub fn clicked_command(terminal: &Terminal, max_chars: usize) -> Option<(String, String)> {
+    let row = with_marks(terminal, |pane| pane.clicked_row)?;
+    command_at(terminal, Some(row), max_chars)
+}
+
+/// Remember which row a right-click at `y` (pixels from the terminal's top) hit.
+pub fn remember_click(terminal: &Terminal, y: f64) {
+    let Some(adjustment) = terminal.vadjustment() else {
+        return;
+    };
+    let height = terminal.char_height().max(1) as f64;
+    with_marks(terminal, |pane| {
+        if terminal_tab::shell_has_foreground(terminal) {
+            sample_offset(terminal, pane);
+        }
+        let row = pane.offset + adjustment.value().floor() as i64 + (y / height).floor() as i64;
+        pane.clicked_row = Some(row);
+    });
+}
+
+/// The command whose section holds `row` (the newest one when `None`), and its
+/// output up to the next prompt or the cursor.
+fn command_at(terminal: &Terminal, row: Option<i64>, max_chars: usize) -> Option<(String, String)> {
     let at_prompt = terminal_tab::shell_has_foreground(terminal);
     let (_, cursor_row) = terminal.cursor_position();
     let columns = terminal.column_count();
     let (start, end) = with_marks(terminal, |pane| {
-        // At a prompt the command ends where that prompt starts.
-        let end = if at_prompt {
-            line_start(terminal, pane, cursor_row) - 1
+        // At a prompt the last command ends where that prompt starts.
+        let last = if at_prompt {
+            line_start(terminal, pane, cursor_row) - terminal_tab::prompt_lines(terminal)
         } else {
             cursor_row
         };
-        let mark = pane
+        let valid: Vec<&Mark> = pane
             .marks
             .iter()
-            .rev()
-            .find(|mark| mark.row <= end && mark.row >= pane.offset)
-            .filter(|mark| same_line(&row_text(terminal, mark.row), columns, mark))?;
-        Some((mark.row, end))
+            .filter(|mark| mark.row >= pane.offset && mark.row <= last)
+            .filter(|mark| same_line(&row_text(terminal, mark.row), columns, mark))
+            .collect();
+        let index = match row {
+            None => valid.len().checked_sub(1)?,
+            // A click on a prompt's first line belongs to that command.
+            Some(row) => valid.iter().rposition(|mark| mark.top() <= row)?,
+        };
+        let end = valid.get(index + 1).map_or(last, |next| next.top() - 1);
+        Some((valid[index].row, end))
     })?;
     let (text, _) = terminal.text_range_format(Format::Text, start, 0, end, columns);
-    Some(split_command(&text?))
+    Some(split_command(&text?, max_chars))
 }
 
 /// Split a block of screen text into its first line (the command) and the
-/// rest (the output), keeping only the end of very long output.
-fn split_command(text: &str) -> (String, String) {
+/// rest (the output), keeping only the end of output past `max_chars`.
+fn split_command(text: &str, max_chars: usize) -> (String, String) {
     let text = text.trim_end();
     let (command, output) = text.split_once('\n').unwrap_or((text, ""));
     let output = output.trim_matches('\n');
     let chars = output.chars().count();
-    let output = if chars > EXPLAIN_MAX_CHARS {
-        let tail: String = output.chars().skip(chars - EXPLAIN_MAX_CHARS).collect();
+    let output = if chars > max_chars {
+        let tail: String = output.chars().skip(chars - max_chars).collect();
         format!("[…earlier output cut…]\n{tail}")
     } else {
         output.to_string()
@@ -317,22 +362,23 @@ fn separator_positions(
     let columns = terminal.column_count();
     let first = pane.offset + adjustment.value().floor() as i64;
     let last = first + terminal.row_count();
-    let mut rows: Vec<i64> = pane
+    let marked: Vec<&Mark> = pane
         .marks
         .iter()
         .filter(|mark| (first..=last).contains(&mark.row))
         .filter(|mark| same_line(&row_text(terminal, mark.row), columns, mark))
-        .map(|mark| mark.row)
         .collect();
+    let newest = marked.last().map(|mark| mark.row);
+    let mut rows: Vec<i64> = marked.iter().map(|mark| mark.top()).collect();
     if at_prompt {
         let (_, cursor_row) = terminal.cursor_position();
         let row = line_start(terminal, pane, cursor_row);
         let text = row_text(terminal, row);
         if !text.trim().is_empty()
             && !is_continuation(pane.last_entered, row, &text)
-            && rows.last().is_none_or(|&newest| newest < row)
+            && newest.is_none_or(|newest| newest < row)
         {
-            rows.push(row);
+            rows.push(row - (terminal_tab::prompt_lines(terminal) - 1));
         }
     }
     let top = pane.offset as f64 + adjustment.value();
@@ -404,7 +450,7 @@ pub fn jump(terminal: &Terminal, direction: Direction) -> bool {
         }
         pane.marks
             .iter()
-            .map(|mark| mark.row - pane.offset)
+            .map(|mark| mark.top() - pane.offset)
             .collect::<Vec<_>>()
     });
     let max_top = (adjustment.upper() - adjustment.page_size()).max(0.0).round() as i64;
@@ -451,7 +497,13 @@ fn record(terminal: &Terminal) {
         // Marks from before a re-wrap are renumbered when next needed; never
         // keep one at or below the new row, which only grows.
         pane.marks.retain(|mark| mark.row < row);
-        pane.marks.push(Mark { row, text, columns });
+        let prompt_rows = terminal_tab::prompt_lines(terminal) - 1;
+        pane.marks.push(Mark {
+            row,
+            text,
+            columns,
+            prompt_rows,
+        });
         if pane.marks.len() > MAX_MARKS {
             let extra = pane.marks.len() - MAX_MARKS;
             pane.marks.drain(..extra);
@@ -601,6 +653,7 @@ mod tests {
             row,
             text: text.to_string(),
             columns: 80,
+            prompt_rows: 0,
         }
     }
 
@@ -646,12 +699,12 @@ mod tests {
 
     #[test]
     fn explained_text_splits_command_from_output_and_keeps_the_end() {
-        let (command, output) = split_command("$ make\nerror: oops\n\n");
+        let (command, output) = split_command("$ make\nerror: oops\n\n", EXPLAIN_MAX_CHARS);
         assert_eq!(command, "$ make");
         assert_eq!(output, "error: oops");
-        assert_eq!(split_command("$ true"), ("$ true".to_string(), String::new()));
+        assert_eq!(split_command("$ true", 10), ("$ true".to_string(), String::new()));
         let long = format!("$ seq\n{}", "x".repeat(EXPLAIN_MAX_CHARS + 10));
-        let (_, output) = split_command(&long);
+        let (_, output) = split_command(&long, EXPLAIN_MAX_CHARS);
         assert!(output.starts_with("[…earlier output cut…]\n"));
         assert_eq!(output.chars().filter(|&c| c == 'x').count(), EXPLAIN_MAX_CHARS);
     }
@@ -675,6 +728,7 @@ mod tests {
             row: 0,
             text: "$ echo aaaa".to_string(),
             columns: 11,
+            prompt_rows: 0,
         };
         assert!(same_line("$ echo aaaabbbb", 40, &full));
         assert!(!same_line("$ echo aaaabbbb", 40, &mark(0, "$ echo aaaa")));

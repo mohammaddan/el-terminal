@@ -14,6 +14,13 @@ use std::thread;
 use vte4::prelude::*;
 use vte4::{Format, Terminal};
 
+/// What the request thread reports to the panel.
+enum AskEvent {
+    /// The reply so far.
+    Partial(String),
+    Done(Result<AskReply, String>),
+}
+
 /// Side panel for AI Ask: prompt → reply with Apply/Run only on shell code blocks.
 pub struct AskPanel {
     root: GtkBox,
@@ -171,6 +178,27 @@ impl AskPanel {
         buffer.set_text(text);
     }
 
+    /// Show the reply as it streams in, as plain text; `show_reply` replaces
+    /// it with the formatted reply (and its Apply/Run buttons) at the end.
+    fn show_partial(&self, text: &str) {
+        let label = match self.results.first_child().and_downcast::<Label>() {
+            Some(label) if label.has_css_class("ask-streaming") => label,
+            _ => {
+                self.clear_results();
+                let label = Label::new(None);
+                label.set_wrap(true);
+                label.set_xalign(0.0);
+                label.set_selectable(true);
+                label.add_css_class("ask-text");
+                label.add_css_class("ask-streaming");
+                self.results.append(&label);
+                label
+            }
+        };
+        label.set_text(text.trim());
+        self.set_status("Answering…");
+    }
+
     pub fn show_reply(
         &self,
         reply: AskReply,
@@ -301,11 +329,15 @@ impl AskPanel {
             TerminalContext::default()
         };
 
-        let (tx, rx) = mpsc::channel::<Result<AskReply, String>>();
+        let (tx, rx) = mpsc::channel::<AskEvent>();
         let settings_c = settings.clone();
         let prompt_owned = prompt.to_string();
         thread::spawn(move || {
-            let _ = tx.send(llm::ask(&settings_c, &prompt_owned, &context));
+            let partial = tx.clone();
+            let result = llm::ask_streaming(&settings_c, &prompt_owned, &context, |so_far| {
+                let _ = partial.send(AskEvent::Partial(so_far.to_string()));
+            });
+            let _ = tx.send(AskEvent::Done(result));
         });
 
         let get_terminal = Rc::new(get_terminal);
@@ -317,7 +349,19 @@ impl AskPanel {
                 #[strong]
                 get_terminal,
                 move || {
-                    match rx.try_recv() {
+                    // Only the newest partial reply matters.
+                    let mut latest = None;
+                    let event = loop {
+                        match rx.try_recv() {
+                            Ok(AskEvent::Partial(text)) => latest = Some(text),
+                            Ok(AskEvent::Done(result)) => break Ok(result),
+                            Err(err) => break Err(err),
+                        }
+                    };
+                    if let (Some(text), Err(mpsc::TryRecvError::Empty)) = (&latest, &event) {
+                        panel.show_partial(text);
+                    }
+                    match event {
                         Ok(Ok(reply)) => {
                             *panel.busy.borrow_mut() = false;
                             panel.ask_btn.set_sensitive(true);

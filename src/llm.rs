@@ -129,6 +129,17 @@ pub fn ask(
     prompt: &str,
     context: &TerminalContext,
 ) -> Result<AskReply, String> {
+    ask_streaming(settings, prompt, context, |_| {})
+}
+
+/// Like `ask`, calling `on_partial` with the reply so far each time a
+/// streamed piece arrives (not at all for a non-streaming reply).
+pub fn ask_streaming(
+    settings: &AppSettings,
+    prompt: &str,
+    context: &TerminalContext,
+    mut on_partial: impl FnMut(&str),
+) -> Result<AskReply, String> {
     let prompt = prompt.trim();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -185,9 +196,7 @@ pub fn ask(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let text = response
-        .into_body()
-        .read_to_string()
+    let text = read_streaming(response.into_body().into_reader(), &mut on_partial)
         .map_err(|e| format!("Failed to read response: {e}"))?;
 
     if !status.is_success() {
@@ -196,6 +205,45 @@ pub fn ask(
 
     let content = extract_assistant_content(&text, &content_type)?;
     parse_reply(&content)
+}
+
+/// Read a response body line by line, reporting the assembled reply each time
+/// a streamed (SSE) piece arrives. Returns the whole body.
+fn read_streaming(reader: impl std::io::Read, on_partial: &mut impl FnMut(&str)) -> std::io::Result<String> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut body = String::new();
+    let mut so_far = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        body.push_str(&line);
+        if let Some(piece) = sse_piece(&line) {
+            so_far.push_str(&piece);
+            on_partial(&so_far);
+        }
+    }
+    Ok(body)
+}
+
+/// The text a single SSE `data:` line adds to the reply, if any.
+fn sse_piece(line: &str) -> Option<String> {
+    let payload = line.trim().strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let value: Value = serde_json::from_str(payload).ok()?;
+    let choice = value.get("choices")?.as_array()?.first()?;
+    choice
+        .pointer("/delta/content")
+        .or_else(|| choice.pointer("/message/content"))
+        .or_else(|| choice.get("text"))
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Runnable command strings only (tests / helpers).
@@ -613,6 +661,21 @@ mod tests {
         let content = extract_assistant_content(body, "application/json").unwrap();
         let cmds = parse_commands(&content).unwrap();
         assert_eq!(cmds, vec!["echo hi"]);
+    }
+
+    #[test]
+    fn streams_partial_replies_as_pieces_arrive() {
+        let body = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n\
+                    data: [DONE]\n";
+        let mut seen = Vec::new();
+        let all = read_streaming(body.as_bytes(), &mut |s: &str| seen.push(s.to_string())).unwrap();
+        assert_eq!(seen, ["Hel", "Hello"]);
+        assert_eq!(all, body);
+        let mut none = 0;
+        read_streaming("{\"choices\":[]}".as_bytes(), &mut |_: &str| none += 1).unwrap();
+        assert_eq!(none, 0);
     }
 
     #[test]
