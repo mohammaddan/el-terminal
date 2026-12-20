@@ -17,6 +17,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Multi-tab sessions (each pane has its own PTY / `$SHELL`)
 - Split panes within a tab (resizable; nestable)
 - Broadcast input (`Ctrl+Shift+B`): what you type or paste in one pane goes to every pane in the tab, e.g. to run the same commands on several servers. The panes get an amber frame, and a **Broadcasting** button in the title bar turns it off
+- Quick select (`Ctrl+Shift+Space`): letter labels over the URLs, file paths, git hashes and IP addresses on screen; type one to copy it, or type it in capitals to paste it at the prompt
 - Command palette (`Ctrl+Shift+P`): search every action by name and see its shortcut
 - Idle panes don't wake the CPU: nothing polls while the shell sits at a prompt
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
@@ -41,6 +42,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 
 **Ask AI**
 - Side panel (toolbar **Ask** or `Ctrl+Shift+/`): prompt → reply; **Apply** / **Run** only on shell code blocks
+- Follow-up questions keep the conversation (the last 8 questions and answers are sent along); **+** in the panel starts a new chat, and Explain always starts one. Enter sends, Shift+Enter adds a line
 - Replies appear as they are written (streamed), then get their Apply/Run buttons when complete
 - **Explain** (`Ctrl+Shift+E`, the right-click menu, or the panel's button): sends the last command and its output (or the selected text) to Ask and asks what went wrong. It always sends that text, even when terminal context sharing is off
 - In-shell: type `?? your question` (or your configured prefix) and press Enter — the answer prints in the terminal below the command (panel stays closed)
@@ -68,6 +70,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Ctrl+Shift+,` | Settings |
 | `Ctrl+Shift+/` | Toggle Ask panel |
 | `Ctrl+Shift+P` | Command palette |
+| `Ctrl+Shift+Space` | Quick select: label the URLs, paths, git hashes and IP addresses on screen; type a label to copy it (in capitals to paste it) |
 | `Ctrl+Shift+B` | Broadcast input to every pane in the tab (on/off) |
 | `Ctrl+Shift+E` | Explain the selected text, or the last command and its output, with Ask |
 | `Ctrl+Shift+Q` | Quit |

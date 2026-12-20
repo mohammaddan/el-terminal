@@ -1,7 +1,8 @@
 //! The short shortcut list shown in the first tab of the first window.
 
 /// Keys and what they do. Two fit side by side in a default-size window.
-const SHORTCUTS: [[(&str, &str); 2]; 5] = [
+const SHORTCUTS: [[(&str, &str); 2]; 6] = [
+    [("Ctrl+Shift+P", "All commands"), ("Ctrl+Shift+Space", "Quick select")],
     [("Ctrl+Shift+T", "New tab"), ("Ctrl+PgUp/PgDn", "Switch tab")],
     [("Ctrl+Shift+R/D", "Split right/down"), ("Alt+Arrows", "Move between panes")],
     [("Ctrl+Shift+F", "Search scrollback"), ("Ctrl+Shift+↑/↓", "Jump between commands")],
@@ -9,7 +10,7 @@ const SHORTCUTS: [[(&str, &str); 2]; 5] = [
     [("Ctrl+Shift+/", "Ask panel"), ("Ctrl+Shift+,", "Settings")],
 ];
 
-const KEY_WIDTH: usize = 16;
+const KEY_WIDTH: usize = 18;
 const ACTION_WIDTH: usize = 19;
 
 /// Terminal output (with colors from the theme's palette) for the list. It is

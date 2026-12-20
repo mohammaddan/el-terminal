@@ -30,6 +30,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Paste", "paste", ""),
     ("Select All", "select-all", ""),
     ("Copy Last Command's Output", "copy-output", ""),
+    ("Quick Select (copy a URL, path or hash)", "quick-select", ""),
     ("Ask…", "ask", ""),
     ("Explain Last Command", "explain", "Ctrl+Shift+E"),
     ("Settings…", "settings", ""),

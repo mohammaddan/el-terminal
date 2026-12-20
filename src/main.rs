@@ -12,6 +12,7 @@ mod palette;
 mod prompt_gap;
 mod prompt_marks;
 mod pty_bridge;
+mod quick_select;
 mod search_bar;
 mod session;
 mod settings;

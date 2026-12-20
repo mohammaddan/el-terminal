@@ -36,6 +36,13 @@ impl ReplySegment {
     }
 }
 
+/// An earlier question and its answer, sent again so follow-ups make sense.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub question: String,
+    pub answer: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AskReply {
     pub segments: Vec<ReplySegment>,
@@ -129,17 +136,20 @@ pub fn ask(
     prompt: &str,
     context: &TerminalContext,
 ) -> Result<AskReply, String> {
-    ask_streaming(settings, prompt, context, |_| {})
+    chat_streaming(settings, &[], prompt, context, |_| {}).map(|(reply, _)| reply)
 }
 
-/// Like `ask`, calling `on_partial` with the reply so far each time a
-/// streamed piece arrives (not at all for a non-streaming reply).
-pub fn ask_streaming(
+/// Like `ask`, after the earlier turns of a conversation, calling
+/// `on_partial` with the reply so far each time a streamed piece arrives (not
+/// at all for a non-streaming reply). Also returns the reply's raw text, to
+/// send back as history with the next question.
+pub fn chat_streaming(
     settings: &AppSettings,
+    history: &[Turn],
     prompt: &str,
     context: &TerminalContext,
     mut on_partial: impl FnMut(&str),
-) -> Result<AskReply, String> {
+) -> Result<(AskReply, String), String> {
     let prompt = prompt.trim();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -163,16 +173,7 @@ pub fn ask_streaming(
 
     let body = ChatRequest {
         model: &settings.llm_model,
-        messages: vec![
-            ChatMessage {
-                role: "system",
-                content: &system,
-            },
-            ChatMessage {
-                role: "user",
-                content: prompt,
-            },
-        ],
+        messages: chat_messages(&system, history, prompt),
         temperature: 0.2,
         stream: true,
     };
@@ -204,7 +205,31 @@ pub fn ask_streaming(
     }
 
     let content = extract_assistant_content(&text, &content_type)?;
-    parse_reply(&content)
+    Ok((parse_reply(&content)?, content))
+}
+
+/// The system prompt, then each earlier question and answer, then the new
+/// question.
+fn chat_messages<'a>(system: &'a str, history: &'a [Turn], prompt: &'a str) -> Vec<ChatMessage<'a>> {
+    let mut messages = vec![ChatMessage {
+        role: "system",
+        content: system,
+    }];
+    for turn in history {
+        messages.push(ChatMessage {
+            role: "user",
+            content: &turn.question,
+        });
+        messages.push(ChatMessage {
+            role: "assistant",
+            content: &turn.answer,
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user",
+        content: prompt,
+    });
+    messages
 }
 
 /// Read a response body line by line, reporting the assembled reply each time
@@ -661,6 +686,25 @@ mod tests {
         let content = extract_assistant_content(body, "application/json").unwrap();
         let cmds = parse_commands(&content).unwrap();
         assert_eq!(cmds, vec!["echo hi"]);
+    }
+
+    #[test]
+    fn follow_ups_send_the_earlier_turns_in_order() {
+        let history = [Turn {
+            question: "what is ls".into(),
+            answer: "It lists files.".into(),
+        }];
+        let messages = chat_messages("sys", &history, "and -la?");
+        let roles: Vec<_> = messages.iter().map(|m| (m.role, m.content)).collect();
+        assert_eq!(
+            roles,
+            [
+                ("system", "sys"),
+                ("user", "what is ls"),
+                ("assistant", "It lists files."),
+                ("user", "and -la?")
+            ]
+        );
     }
 
     #[test]

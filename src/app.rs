@@ -5,6 +5,7 @@ use crate::launch;
 use crate::notify;
 use crate::palette;
 use crate::prompt_marks;
+use crate::quick_select;
 use crate::pty_bridge::FinishedCommand;
 use crate::search_bar::SearchBar;
 use crate::session::{self, Node, Session, SplitDirection, TabLayout};
@@ -926,6 +927,20 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     ));
     state.window.add_action(&palette_action);
 
+    let quick_select_action = gio::SimpleAction::new("quick-select", None);
+    quick_select_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| {
+            if let Some(term) = active_terminal(&state) {
+                if !quick_select::toggle(&term) {
+                    term.error_bell();
+                }
+            }
+        }
+    ));
+    state.window.add_action(&quick_select_action);
+
     let focus_action = gio::SimpleAction::new("focus-active", None);
     focus_action.connect_activate(clone!(
         #[strong]
@@ -994,6 +1009,7 @@ fn explain(state: &Rc<AppState>, which: Which) {
     AskPanel::run_prompt(
         &panel,
         &prompt,
+        true,
         &settings,
         clone!(
             #[strong]
@@ -1115,6 +1131,7 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
     app.set_accels_for_action("win.find", &["<Control><Shift>f"]);
     app.set_accels_for_action("win.broadcast", &["<Control><Shift>b"]);
     app.set_accels_for_action("win.palette", &["<Control><Shift>p"]);
+    app.set_accels_for_action("win.quick-select", &["<Control><Shift>space"]);
     app.set_accels_for_action("win.prev-tab", &["<Control>Page_Up", "<Control>KP_Page_Up"]);
     app.set_accels_for_action(
         "win.next-tab",

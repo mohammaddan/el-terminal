@@ -924,7 +924,7 @@ fn cell_at(terminal: &Terminal, x: f64, y: f64) -> (i64, i64) {
 }
 
 /// Terminal cells taken by `ch`, following the locale's `wcwidth` like VTE.
-fn cell_width(ch: char) -> usize {
+pub fn cell_width(ch: char) -> usize {
     extern "C" {
         fn wcwidth(c: libc::wchar_t) -> libc::c_int;
     }

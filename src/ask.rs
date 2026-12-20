@@ -18,13 +18,23 @@ use vte4::{Format, Terminal};
 enum AskEvent {
     /// The reply so far.
     Partial(String),
-    Done(Result<AskReply, String>),
+    Done(Result<(AskReply, String), String>),
 }
+
+/// Earlier turns kept for follow-ups; older ones are dropped.
+const MAX_TURNS: usize = 8;
+/// How much of a question the conversation shows (an Explain is long).
+const QUESTION_PREVIEW_CHARS: usize = 160;
 
 /// Side panel for AI Ask: prompt → reply with Apply/Run only on shell code blocks.
 pub struct AskPanel {
     root: GtkBox,
     results: GtkBox,
+    results_scroll: ScrolledWindow,
+    /// Where the reply being received goes.
+    reply_box: RefCell<Option<GtkBox>>,
+    /// The conversation so far, sent with each follow-up.
+    history: RefCell<Vec<llm::Turn>>,
     status: Label,
     prompt: TextView,
     ask_btn: Button,
@@ -49,24 +59,45 @@ impl AskPanel {
         title.add_css_class("ask-title");
         title.set_hexpand(true);
         title.set_xalign(0.0);
+        let new_chat = Button::from_icon_name("list-add-symbolic");
+        new_chat.add_css_class("ask-close");
+        new_chat.set_tooltip_text(Some("New chat"));
         let close = Button::from_icon_name("window-close-symbolic");
         close.add_css_class("ask-close");
         close.set_tooltip_text(Some("Close"));
         header.append(&title);
+        header.append(&new_chat);
         header.append(&close);
         root.append(&header);
+
+        let status = Label::new(None);
+        status.add_css_class("ask-status");
+        status.set_wrap(true);
+        status.set_xalign(0.0);
+        root.append(&status);
+
+        let results = GtkBox::new(Orientation::Vertical, 10);
+        results.add_css_class("ask-results");
+        results.set_hexpand(true);
+
+        let results_scroll = ScrolledWindow::new();
+        results_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+        results_scroll.set_vexpand(true);
+        results_scroll.set_child(Some(&results));
+        root.append(&results_scroll);
 
         let prompt = TextView::new();
         prompt.add_css_class("ask-prompt");
         prompt.set_wrap_mode(gtk4::WrapMode::WordChar);
         prompt.set_accepts_tab(false);
         prompt.set_monospace(true);
-        prompt.set_size_request(-1, 90);
+        prompt.set_size_request(-1, 64);
 
         let prompt_scroll = ScrolledWindow::new();
         prompt_scroll.set_policy(PolicyType::Automatic, PolicyType::Automatic);
         prompt_scroll.set_child(Some(&prompt));
-        prompt_scroll.set_min_content_height(90);
+        prompt_scroll.set_min_content_height(64);
+        prompt_scroll.set_max_content_height(160);
         prompt_scroll.add_css_class("ask-prompt-scroll");
         root.append(&prompt_scroll);
 
@@ -83,25 +114,12 @@ impl AskPanel {
         actions.append(&ask_btn);
         root.append(&actions);
 
-        let status = Label::new(None);
-        status.add_css_class("ask-status");
-        status.set_wrap(true);
-        status.set_xalign(0.0);
-        root.append(&status);
-
-        let results = GtkBox::new(Orientation::Vertical, 8);
-        results.add_css_class("ask-results");
-        results.set_hexpand(true);
-
-        let results_scroll = ScrolledWindow::new();
-        results_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
-        results_scroll.set_vexpand(true);
-        results_scroll.set_child(Some(&results));
-        root.append(&results_scroll);
-
         let panel = Rc::new(Self {
             root,
             results,
+            results_scroll,
+            reply_box: RefCell::new(None),
+            history: RefCell::new(Vec::new()),
             status,
             prompt,
             ask_btn,
@@ -117,6 +135,37 @@ impl AskPanel {
                 panel.set_visible(false);
             }
         ));
+        new_chat.connect_clicked(clone!(
+            #[weak]
+            panel,
+            move |_| {
+                if !*panel.busy.borrow() {
+                    panel.new_chat();
+                    panel.set_status("");
+                    panel.prompt.grab_focus();
+                }
+            }
+        ));
+
+        // Enter sends; Shift+Enter starts a new line.
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(clone!(
+            #[weak]
+            panel,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, mods| {
+                use gtk4::gdk::{Key, ModifierType};
+                let enter = matches!(key, Key::Return | Key::KP_Enter);
+                if enter && !mods.contains(ModifierType::SHIFT_MASK) {
+                    panel.ask_btn.emit_clicked();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        panel.prompt.add_controller(keys);
 
         panel
     }
@@ -145,9 +194,69 @@ impl AskPanel {
         self.set_visible(!self.is_visible());
     }
 
-    pub fn clear_results(&self) {
+    /// Forget the conversation and clear it from the panel.
+    pub fn new_chat(&self) {
+        self.history.borrow_mut().clear();
+        self.reply_box.borrow_mut().take();
         while let Some(child) = self.results.first_child() {
             self.results.remove(&child);
+        }
+        self.prompt.buffer().set_text("");
+        self.update_placeholder();
+    }
+
+    fn update_placeholder(&self) {
+        let follow_up = !self.history.borrow().is_empty();
+        self.prompt.set_tooltip_text(Some(if follow_up {
+            "Ask a follow-up (Enter to send, Shift+Enter for a new line)"
+        } else {
+            "Ask anything (Enter to send, Shift+Enter for a new line)"
+        }));
+    }
+
+    /// Start a turn in the conversation: show the question, and make room
+    /// for its reply.
+    fn begin_turn(&self, question: &str) {
+        let turn = GtkBox::new(Orientation::Vertical, 6);
+        turn.add_css_class("ask-turn");
+        let shown = question_preview(question);
+        let label = Label::new(Some(&shown));
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        label.set_xalign(0.0);
+        label.set_selectable(true);
+        label.add_css_class("ask-question");
+        turn.append(&label);
+        let reply = GtkBox::new(Orientation::Vertical, 8);
+        turn.append(&reply);
+        self.results.append(&turn);
+        *self.reply_box.borrow_mut() = Some(reply);
+        self.scroll_to_end();
+    }
+
+    /// Show the newest part of the conversation (once it has been laid out).
+    fn scroll_to_end(&self) {
+        let adjustment = self.results_scroll.vadjustment();
+        glib::idle_add_local_once(move || {
+            adjustment.set_value(adjustment.upper() - adjustment.page_size());
+        });
+    }
+
+    fn reply_box(&self) -> GtkBox {
+        self.reply_box
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let reply = GtkBox::new(Orientation::Vertical, 8);
+                self.results.append(&reply);
+                reply
+            })
+            .clone()
+    }
+
+    fn clear_reply(&self) {
+        let reply = self.reply_box();
+        while let Some(child) = reply.first_child() {
+            reply.remove(&child);
         }
     }
 
@@ -173,29 +282,26 @@ impl AskPanel {
         buffer.text(&start, &end, false).to_string()
     }
 
-    pub fn set_prompt_text(&self, text: &str) {
-        let buffer = self.prompt.buffer();
-        buffer.set_text(text);
-    }
-
     /// Show the reply as it streams in, as plain text; `show_reply` replaces
     /// it with the formatted reply (and its Apply/Run buttons) at the end.
     fn show_partial(&self, text: &str) {
-        let label = match self.results.first_child().and_downcast::<Label>() {
+        let reply = self.reply_box();
+        let label = match reply.first_child().and_downcast::<Label>() {
             Some(label) if label.has_css_class("ask-streaming") => label,
             _ => {
-                self.clear_results();
+                self.clear_reply();
                 let label = Label::new(None);
                 label.set_wrap(true);
                 label.set_xalign(0.0);
                 label.set_selectable(true);
                 label.add_css_class("ask-text");
                 label.add_css_class("ask-streaming");
-                self.results.append(&label);
+                reply.append(&label);
                 label
             }
         };
         label.set_text(text.trim());
+        self.scroll_to_end();
         self.set_status("Answering…");
     }
 
@@ -204,7 +310,8 @@ impl AskPanel {
         reply: AskReply,
         get_terminal: impl Fn() -> Option<Terminal> + 'static,
     ) {
-        self.clear_results();
+        self.clear_reply();
+        let results = self.reply_box();
         if reply.is_empty() {
             self.set_status("Empty reply.");
             return;
@@ -230,7 +337,7 @@ impl AskPanel {
                     label.set_xalign(0.0);
                     label.set_selectable(true);
                     label.add_css_class("ask-text");
-                    self.results.append(&label);
+                    results.append(&label);
                 }
                 ReplySegment::Code { code, .. } => {
                     let row = GtkBox::new(Orientation::Vertical, 6);
@@ -280,16 +387,19 @@ impl AskPanel {
                     buttons.append(&run);
                     row.append(&label);
                     row.append(&buttons);
-                    self.results.append(&row);
+                    results.append(&row);
                 }
             }
         }
     }
 
     /// Run an Ask query (from the panel button or an in-shell prefix).
+    /// With `fresh`, the question starts a new conversation; otherwise it
+    /// follows up on the one shown.
     pub fn run_prompt(
         panel: &Rc<Self>,
         prompt: &str,
+        fresh: bool,
         settings: &AppSettings,
         get_terminal: impl Fn() -> Option<Terminal> + 'static,
         open_settings: impl Fn() + 'static,
@@ -309,14 +419,17 @@ impl AskPanel {
             return;
         }
 
-        panel.set_prompt_text(prompt);
+        if fresh {
+            panel.new_chat();
+        }
+        panel.prompt.buffer().set_text("");
         panel.set_visible(true);
+        panel.begin_turn(prompt);
         if settings.ask_share_terminal_context {
             panel.set_status_sharing("Sharing terminal context…");
         } else {
             panel.set_status("Thinking… (terminal context not shared)");
         }
-        panel.clear_results();
         panel.ask_btn.set_sensitive(false);
         panel.explain_btn.set_sensitive(false);
         *panel.busy.borrow_mut() = true;
@@ -332,9 +445,10 @@ impl AskPanel {
         let (tx, rx) = mpsc::channel::<AskEvent>();
         let settings_c = settings.clone();
         let prompt_owned = prompt.to_string();
+        let history = panel.history.borrow().clone();
         thread::spawn(move || {
             let partial = tx.clone();
-            let result = llm::ask_streaming(&settings_c, &prompt_owned, &context, |so_far| {
+            let result = llm::chat_streaming(&settings_c, &history, &prompt_owned, &context, |so_far| {
                 let _ = partial.send(AskEvent::Partial(so_far.to_string()));
             });
             let _ = tx.send(AskEvent::Done(result));
@@ -348,6 +462,8 @@ impl AskPanel {
                 panel,
                 #[strong]
                 get_terminal,
+                #[to_owned]
+                prompt,
                 move || {
                     // Only the newest partial reply matters.
                     let mut latest = None;
@@ -362,7 +478,17 @@ impl AskPanel {
                         panel.show_partial(text);
                     }
                     match event {
-                        Ok(Ok(reply)) => {
+                        Ok(Ok((reply, raw))) => {
+                            {
+                                let mut history = panel.history.borrow_mut();
+                                history.push(llm::Turn {
+                                    question: prompt.clone(),
+                                    answer: raw,
+                                });
+                                let extra = history.len().saturating_sub(MAX_TURNS);
+                                history.drain(..extra);
+                            }
+                            panel.update_placeholder();
                             *panel.busy.borrow_mut() = false;
                             panel.ask_btn.set_sensitive(true);
                             panel.explain_btn.set_sensitive(true);
@@ -413,7 +539,7 @@ impl AskPanel {
                 let prompt = panel.prompt_text();
                 let gt = get_terminal.clone();
                 let os = open_settings.clone();
-                Self::run_prompt(&panel, &prompt, &settings, move || gt(), move || os());
+                Self::run_prompt(&panel, &prompt, false, &settings, move || gt(), move || os());
             }
         ));
     }
@@ -631,6 +757,16 @@ mod tests {
         // `??` must be its own token, not mid-word.
         assert!(extract_shell_ask_query("echo foo??bar", "??").is_none());
     }
+}
+
+/// The first part of a question, for showing in the conversation.
+fn question_preview(question: &str) -> String {
+    let question = question.trim();
+    if question.chars().count() <= QUESTION_PREVIEW_CHARS {
+        return question.to_string();
+    }
+    let cut: String = question.chars().take(QUESTION_PREVIEW_CHARS).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// The question sent for Explain: what to explain, and the text itself.

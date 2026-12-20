@@ -631,3 +631,21 @@ vte-terminal.broadcasting {
 .ask-streaming {
   color: @fg_primary;
 }
+
+/* Ask conversation */
+.ask-question {
+  background-color: alpha(@accent_blue, 0.12);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: @fg_primary;
+}
+
+.ask-turn {
+  margin-bottom: 4px;
+}
+
+/* Quick select labels (Ctrl+Shift+Space) */
+.quick-select {
+  color: @warning;
+}
