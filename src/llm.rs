@@ -37,7 +37,7 @@ impl ReplySegment {
 }
 
 /// An earlier question and its answer, sent again so follow-ups make sense.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     pub question: String,
     pub answer: String,

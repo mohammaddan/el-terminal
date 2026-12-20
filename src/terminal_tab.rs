@@ -518,6 +518,39 @@ pub fn prompt_lines(terminal: &Terminal) -> i64 {
     })
 }
 
+/// What the pane shows, for restoring on the next start: up to the last
+/// [`session::OUTPUT_MAX_LINES`] rows, without the live prompt. `None` when
+/// there is nothing but the prompt.
+pub fn output_text(terminal: &Terminal) -> Option<String> {
+    let (_, cursor_row) = terminal.cursor_position();
+    // At the prompt, leave it out: the new shell prints its own.
+    let end = if shell_has_foreground(terminal) {
+        cursor_row - prompt_lines(terminal)
+    } else {
+        cursor_row
+    };
+    if end < 0 {
+        return None;
+    }
+    let start = (end - crate::session::OUTPUT_MAX_LINES as i64 + 1).max(0);
+    let (text, _) =
+        terminal.text_range_format(Format::Text, start, 0, end, terminal.column_count());
+    let text = crate::session::tail_output(
+        text.as_deref().unwrap_or(""),
+        crate::session::OUTPUT_MAX_LINES,
+        crate::session::OUTPUT_MAX_BYTES,
+    );
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Put output saved by the last session back in a new pane, with a dim line
+/// under it, before the shell prints its first prompt.
+pub fn show_restored_output(terminal: &Terminal, text: &str) {
+    let mut bytes = text.replace('\n', "\r\n");
+    bytes.push_str("\r\n\x1b[2m── restored from last session ──\x1b[0m\r\n");
+    terminal.feed(bytes.as_bytes());
+}
+
 /// The directory the pane's shell is in, if it is known to be local.
 ///
 /// Reads the shell's real cwd when it runs behind the PTY bridge; otherwise

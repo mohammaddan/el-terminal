@@ -11,6 +11,7 @@ use crate::search_bar::SearchBar;
 use crate::session::{self, Node, Session, SplitDirection, TabLayout};
 use crate::settings::AppSettings;
 use crate::settings_ui;
+use crate::shortcuts;
 use crate::tab_bar;
 use crate::terminal_links;
 use crate::terminal_tab::{self, SpawnOpts};
@@ -121,6 +122,8 @@ struct AppState {
     broadcast_btn: gtk4::Button,
     search_bar: RefCell<Option<Rc<SearchBar>>>,
     palette: RefCell<Option<Rc<palette::Palette>>>,
+    /// Current keyboard shortcuts, matched before VTE sees a key press.
+    bindings: RefCell<shortcuts::Bindings>,
     /// Held while this window is open, so other launches know it is running.
     _instance_lock: Option<session::InstanceLock>,
     /// Desktop notification id per tab name, to update or close it.
@@ -274,6 +277,7 @@ pub fn build_ui(app: &Application) {
         broadcast_btn: broadcast_btn.clone(),
         search_bar: RefCell::new(None),
         palette: RefCell::new(None),
+        bindings: RefCell::new(shortcuts::Bindings::default()),
         _instance_lock: instance_lock,
         notification_ids: RefCell::new(HashMap::new()),
         pending_command: RefCell::new(launch_opts.command),
@@ -324,7 +328,8 @@ pub fn build_ui(app: &Application) {
     install_menu(&menu_btn, &state);
     install_window_controls(&state.window, &minimize_btn, &maximize_btn, &close_win_btn);
     install_actions(&state);
-    install_shortcuts(app, &state);
+    install_shortcuts(&state);
+    listen_for_notification_clicks(&state);
 
     {
         let s = state.clone();
@@ -366,7 +371,7 @@ pub fn build_ui(app: &Application) {
         let weak = Rc::downgrade(&state);
         state.window.connect_close_request(move |_| {
             if let Some(state) = weak.upgrade() {
-                save_session(&state);
+                save_session(&state, true);
             }
             glib::Propagation::Proceed
         });
@@ -376,10 +381,17 @@ pub fn build_ui(app: &Application) {
     // specific command or folder.
     let explicit_launch =
         state.pending_command.borrow().is_some() || state.pending_cwd.borrow().is_some();
-    let restored = state.settings.borrow().restore_session
-        && only_window
-        && !explicit_launch
-        && session::load().is_some_and(|saved| restore_session(&state, &saved));
+    let saved = (state.settings.borrow().restore_session && only_window && !explicit_launch)
+        .then(session::load)
+        .flatten();
+    // The first pane gets its old output back: the shortcuts would only
+    // repeat what is already in it.
+    let first_pane_restored = saved
+        .as_ref()
+        .and_then(|saved| saved.tabs.first())
+        .and_then(|tab| tab.root.first_pane_output())
+        .is_some_and(|name| session::load_output(name).is_some());
+    let restored = saved.is_some_and(|saved| restore_session(&state, &saved));
     if !restored {
         add_tab(&state);
     }
@@ -387,7 +399,9 @@ pub fn build_ui(app: &Application) {
         // Still in the same main loop turn as the spawn, so this is on screen
         // before anything the shell prints.
         if let Some(pane) = state.tabs.borrow().first().and_then(|tab| tab.panes.first()) {
-            pane.terminal.feed(welcome::text().as_bytes());
+            if !first_pane_restored {
+                pane.terminal.feed(welcome::text().as_bytes());
+            }
         }
     }
     state.window.present();
@@ -465,6 +479,33 @@ fn raise_attention(
     });
 }
 
+/// Clicking one of this window's notifications shows its tab.
+fn listen_for_notification_clicks(state: &Rc<AppState>) {
+    let weak = Rc::downgrade(state);
+    notify::listen(move |id, token| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        // Every window hears every click; only the one that sent it acts.
+        let tab_name = state
+            .notification_ids
+            .borrow()
+            .iter()
+            .find(|(_, sent)| **sent == id)
+            .map(|(name, _)| name.clone());
+        let Some(tab_name) = tab_name else {
+            return;
+        };
+        state.notification_ids.borrow_mut().remove(&tab_name);
+        select_tab_by_name(&state, &tab_name);
+        if let Some(token) = token {
+            // Lets the compositor give focus to the window (xdg-activation).
+            state.window.set_startup_id(&token);
+        }
+        state.window.present();
+    });
+}
+
 /// The user is looking at `tab_name`: drop its marker and notification.
 fn clear_attention(state: &AppState, tab_name: &str) {
     if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == tab_name) {
@@ -479,6 +520,17 @@ fn clear_attention(state: &AppState, tab_name: &str) {
 fn restore_session(state: &Rc<AppState>, saved: &Session) -> bool {
     for layout in &saved.tabs {
         add_tab_with(state, Some(layout));
+    }
+    let ask = session::load_ask();
+    // The panes have their output now; don't keep it on disk while running.
+    session::clear_outputs();
+    if !ask.is_empty() && state.settings.borrow().restore_output {
+        if let Some(panel) = state.ask_panel.borrow().as_ref() {
+            let weak = Rc::downgrade(state);
+            panel.restore(ask, move || {
+                weak.upgrade().and_then(|state| active_terminal(&state))
+            });
+        }
     }
     let name = state
         .tabs
@@ -495,19 +547,28 @@ fn restore_session(state: &Rc<AppState>, saved: &Session) -> bool {
 }
 
 /// Remember this window's tabs for the next start (or forget them when
-/// restore is turned off).
-fn save_session(state: &AppState) {
-    if !state.settings.borrow().restore_session {
+/// restore is turned off). `closing` also keeps what each pane shows and the
+/// Ask conversation (when Restore terminal output is on), in private files
+/// apart from the layout; saves while the window stays open (a rename)
+/// leave that for the close.
+fn save_session(state: &AppState, closing: bool) {
+    let (restore, keep_output) = {
+        let settings = state.settings.borrow();
+        (settings.restore_session, settings.restore_output)
+    };
+    if !restore {
         session::clear();
+        session::clear_outputs();
         return;
     }
+    let mut outputs = (closing && keep_output).then(Vec::new);
     let tabs: Vec<TabLayout> = state
         .tabs
         .borrow()
         .iter()
         .map(|tab| {
             let mut terminals = Vec::new();
-            let root = layout_from_widget(&tab.root, &mut terminals);
+            let root = layout_from_widget(&tab.root, &mut terminals, &mut outputs);
             let focused = tab.focused.get();
             let focused_pane = tab
                 .panes
@@ -525,23 +586,56 @@ fn save_session(state: &AppState) {
     if tabs.is_empty() {
         return;
     }
-    if let Err(err) = session::save(&Session::new(state.active.get(), tabs)) {
+    let saved = Session::new(state.active.get(), tabs);
+    if closing {
+        let written = match &outputs {
+            Some(outputs) => {
+                let ask = state
+                    .ask_panel
+                    .borrow()
+                    .as_ref()
+                    .map(|panel| panel.history())
+                    .unwrap_or_default();
+                session::save_outputs(outputs, &ask)
+            }
+            None => {
+                session::clear_outputs();
+                Ok(())
+            }
+        };
+        if let Err(err) = written {
+            eprintln!("failed to save terminal output: {err}");
+        }
+    }
+    if let Err(err) = session::save(&saved) {
         eprintln!("failed to save session: {err}");
     }
 }
 
-/// Describe a tab's widget tree. `terminals` collects panes in layout order.
-fn layout_from_widget(widget: &Widget, terminals: &mut Vec<Terminal>) -> Node {
+/// Describe a tab's widget tree. `terminals` collects panes in layout order;
+/// `outputs`, when given, collects each pane's text under a file name.
+fn layout_from_widget(
+    widget: &Widget,
+    terminals: &mut Vec<Terminal>,
+    outputs: &mut Option<Vec<(String, String)>>,
+) -> Node {
     if let Some(terminal) = widget.downcast_ref::<Terminal>() {
         terminals.push(terminal.clone());
+        let output = outputs.as_mut().and_then(|outputs| {
+            let text = terminal_tab::output_text(terminal)?;
+            let name = format!("pane-{}.txt", outputs.len());
+            outputs.push((name.clone(), text));
+            Some(name)
+        });
         return Node::Pane {
             cwd: terminal_tab::shell_cwd(terminal),
+            output,
         };
     }
     // A pane is an overlay holding the terminal and its scrollbar.
     if let Some(pane) = widget.downcast_ref::<gtk4::Overlay>() {
         if let Some(child) = pane.child() {
-            return layout_from_widget(&child, terminals);
+            return layout_from_widget(&child, terminals, outputs);
         }
     }
     if let Some(paned) = widget.downcast_ref::<Paned>() {
@@ -560,15 +654,15 @@ fn layout_from_widget(widget: &Widget, terminals: &mut Vec<Terminal>) -> Node {
                 Node::Split {
                     direction,
                     ratio,
-                    start: Box::new(layout_from_widget(&start, terminals)),
-                    end: Box::new(layout_from_widget(&end, terminals)),
+                    start: Box::new(layout_from_widget(&start, terminals, outputs)),
+                    end: Box::new(layout_from_widget(&end, terminals, outputs)),
                 }
             }
-            (Some(only), None) | (None, Some(only)) => layout_from_widget(&only, terminals),
-            (None, None) => Node::Pane { cwd: None },
+            (Some(only), None) | (None, Some(only)) => layout_from_widget(&only, terminals, outputs),
+            (None, None) => Node::Pane { cwd: None, output: None },
         };
     }
-    Node::Pane { cwd: None }
+    Node::Pane { cwd: None, output: None }
 }
 
 fn apply_working_directory(dir: &str) {
@@ -1116,56 +1210,25 @@ fn install_actions(state: &Rc<AppState>) {
     );
 }
 
-fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
-    app.set_accels_for_action("win.copy", &["<Control><Shift>c"]);
-    app.set_accels_for_action("win.paste", &["<Control><Shift>v"]);
-    app.set_accels_for_action("win.select-all", &["<Control><Shift>a"]);
-    app.set_accels_for_action("win.new-tab", &["<Control><Shift>t"]);
-    app.set_accels_for_action("win.split-right", &["<Control><Shift>r"]);
-    app.set_accels_for_action("win.split-down", &["<Control><Shift>d"]);
-    // Closes the focused pane; closes the tab when only one pane remains.
-    app.set_accels_for_action("win.close-pane", &["<Control><Shift>w"]);
-    app.set_accels_for_action("win.quit", &["<Control><Shift>q"]);
-    app.set_accels_for_action("win.settings", &["<Control><Shift>comma"]);
-    app.set_accels_for_action("win.ask", &["<Control><Shift>slash"]);
-    app.set_accels_for_action("win.find", &["<Control><Shift>f"]);
-    app.set_accels_for_action("win.broadcast", &["<Control><Shift>b"]);
-    app.set_accels_for_action("win.palette", &["<Control><Shift>p"]);
-    app.set_accels_for_action("win.quick-select", &["<Control><Shift>space"]);
-    app.set_accels_for_action("win.prev-tab", &["<Control>Page_Up", "<Control>KP_Page_Up"]);
-    app.set_accels_for_action(
-        "win.next-tab",
-        &["<Control>Page_Down", "<Control>KP_Page_Down"],
-    );
-    app.set_accels_for_action("win.focus-pane-left", &["<Alt>Left", "<Alt>KP_Left"]);
-    app.set_accels_for_action("win.focus-pane-right", &["<Alt>Right", "<Alt>KP_Right"]);
-    app.set_accels_for_action("win.focus-pane-up", &["<Alt>Up", "<Alt>KP_Up"]);
-    app.set_accels_for_action("win.focus-pane-down", &["<Alt>Down", "<Alt>KP_Down"]);
+fn install_shortcuts(state: &Rc<AppState>) {
+    apply_shortcuts(state);
 
-    // Ensure VTE doesn't swallow window shortcuts before actions.
+    // VTE swallows most key presses before GTK's accelerators see them, so
+    // match the configured shortcuts here first.
     let controller = EventControllerKey::new();
     controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
     controller.connect_key_pressed(clone!(
         #[strong]
         state,
-        move |_, key, _code, mods| {
+        move |_, key, code, mods| {
+            if let Some(action) = state.bindings.borrow().matching(key, code, mods) {
+                WidgetExt::activate_action(&state.window, &format!("win.{action}"), None).ok();
+                return glib::Propagation::Stop;
+            }
+
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
             let shift = mods.contains(ModifierType::SHIFT_MASK);
             let alt = mods.contains(ModifierType::ALT_MASK);
-
-            if ctrl && !shift && !alt {
-                match key {
-                    Key::Page_Up | Key::KP_Page_Up => {
-                        cycle_tab(&state, -1);
-                        return glib::Propagation::Stop;
-                    }
-                    Key::Page_Down | Key::KP_Page_Down => {
-                        cycle_tab(&state, 1);
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
 
             // Zoom the focused pane: Ctrl+= / Ctrl++ in, Ctrl+- out, Ctrl+0 reset.
             if ctrl && !alt {
@@ -1187,99 +1250,35 @@ fn install_shortcuts(app: &Application, state: &Rc<AppState>) {
                 }
             }
 
-            if alt && !ctrl {
-                match key {
-                    Key::Left | Key::KP_Left => {
-                        focus_pane_in_direction(&state, PaneDir::Left);
-                        return glib::Propagation::Stop;
-                    }
-                    Key::Right | Key::KP_Right => {
-                        focus_pane_in_direction(&state, PaneDir::Right);
-                        return glib::Propagation::Stop;
-                    }
-                    Key::Up | Key::KP_Up => {
-                        focus_pane_in_direction(&state, PaneDir::Up);
-                        return glib::Propagation::Stop;
-                    }
-                    Key::Down | Key::KP_Down => {
-                        focus_pane_in_direction(&state, PaneDir::Down);
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-
-            let ctrl_shift = ctrl && shift;
-            if !ctrl_shift {
-                return glib::Propagation::Proceed;
-            }
-            match key {
-                Key::Up | Key::KP_Up | Key::Down | Key::KP_Down => {
-                    let direction = if matches!(key, Key::Up | Key::KP_Up) {
-                        prompt_marks::Direction::Previous
-                    } else {
-                        prompt_marks::Direction::Next
-                    };
+            // Jump between prompts: Ctrl+Shift+Up / Down.
+            if ctrl && shift && !alt {
+                let direction = match key {
+                    Key::Up | Key::KP_Up => Some(prompt_marks::Direction::Previous),
+                    Key::Down | Key::KP_Down => Some(prompt_marks::Direction::Next),
+                    _ => None,
+                };
+                if let Some(direction) = direction {
                     if let Some(term) = active_terminal(&state) {
                         prompt_marks::jump(&term, direction);
                     }
-                    glib::Propagation::Stop
+                    return glib::Propagation::Stop;
                 }
-                Key::c | Key::C => {
-                    if let Some(term) = active_terminal(&state) {
-                        terminal_tab::copy_selection(&term);
-                    }
-                    glib::Propagation::Stop
-                }
-                Key::v | Key::V => {
-                    if let Some(term) = active_terminal(&state) {
-                        terminal_tab::paste_clipboard(&term);
-                    }
-                    glib::Propagation::Stop
-                }
-                Key::a | Key::A => {
-                    if let Some(term) = active_terminal(&state) {
-                        terminal_tab::select_all(&term);
-                    }
-                    glib::Propagation::Stop
-                }
-                Key::t | Key::T => {
-                    add_tab(&state);
-                    glib::Propagation::Stop
-                }
-                Key::w | Key::W => {
-                    close_active_pane(&state);
-                    glib::Propagation::Stop
-                }
-                Key::r | Key::R => {
-                    split_active(&state, Orientation::Horizontal);
-                    glib::Propagation::Stop
-                }
-                Key::d | Key::D => {
-                    split_active(&state, Orientation::Vertical);
-                    glib::Propagation::Stop
-                }
-                Key::q | Key::Q => {
-                    state.window.close();
-                    glib::Propagation::Stop
-                }
-                Key::comma => {
-                    open_settings(&state);
-                    glib::Propagation::Stop
-                }
-                Key::slash | Key::question => {
-                    toggle_ask(&state);
-                    glib::Propagation::Stop
-                }
-                Key::e | Key::E => {
-                    explain(&state, Which::Last);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
             }
+            glib::Propagation::Proceed
         }
     ));
     state.window.add_controller(controller);
+}
+
+/// Load the shortcuts from settings: the matcher above, plus application
+/// accelerators so menus and the palette show the same keys.
+fn apply_shortcuts(state: &AppState) {
+    let overrides = state.settings.borrow().shortcuts.clone();
+    let display = gtk4::prelude::WidgetExt::display(&state.window);
+    *state.bindings.borrow_mut() = shortcuts::Bindings::new(Some(&display), &overrides);
+    if let Some(app) = state.window.application() {
+        shortcuts::apply_accels(&app, &overrides);
+    }
 }
 
 fn open_settings(state: &Rc<AppState>) {
@@ -1335,6 +1334,7 @@ fn apply_theme_style(state: &AppState) {
 
 fn apply_settings_to_all(state: &AppState) {
     apply_theme_style(state);
+    apply_shortcuts(state);
     let settings = state.settings.borrow().clone();
     terminal_tab::set_clipboard_policy(settings.clipboard_write);
     prompt_marks::set_separators(settings.prompt_separators);
@@ -1489,12 +1489,18 @@ fn build_pane(state: &Rc<AppState>, tab_name: &str, opts: SpawnOpts, panes: &mut
 /// Recreate a saved split tree, starting each shell in its saved folder.
 fn build_layout(state: &Rc<AppState>, tab_name: &str, node: &Node, panes: &mut Vec<Pane>) -> Widget {
     match node {
-        Node::Pane { cwd } => {
+        Node::Pane { cwd, output } => {
             let opts = SpawnOpts {
                 working_directory: cwd.clone(),
                 command: None,
             };
-            build_pane(state, tab_name, opts, panes)
+            let node = build_pane(state, tab_name, opts, panes);
+            // Same main loop turn as the spawn, so it lands above the shell's
+            // first prompt.
+            if let (Some(text), Some(pane)) = (output.as_deref().and_then(session::load_output), panes.last()) {
+                terminal_tab::show_restored_output(&pane.terminal, &text);
+            }
+            node
         }
         Node::Split {
             direction,
@@ -1818,7 +1824,7 @@ fn rename_tab(state: &Rc<AppState>, tab_name: &str) {
             if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == tab_name) {
                 tab.rename(&entry.text());
             }
-            save_session(&state);
+            save_session(&state, false);
             popover.popdown();
         }
     ));

@@ -32,7 +32,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Copy Last Command's Output", "copy-output", ""),
     ("Quick Select (copy a URL, path or hash)", "quick-select", ""),
     ("Ask…", "ask", ""),
-    ("Explain Last Command", "explain", "Ctrl+Shift+E"),
+    ("Explain Last Command", "explain", ""),
     ("Settings…", "settings", ""),
     ("Quit", "quit", ""),
 ];
@@ -248,11 +248,9 @@ impl Palette {
             let accel = app
                 .accels_for_action(&format!("win.{action}"))
                 .first()
-                .and_then(|accel| gtk4::accelerator_parse(accel.as_str()))
-                .map(|(key, mods)| gtk4::accelerator_get_label(key, mods).to_string());
-            if let Some(accel) = accel {
-                shortcut.set_text(&accel);
-            }
+                .map(|accel| crate::shortcuts::label(accel))
+                .unwrap_or_default();
+            shortcut.set_text(&accel);
         }
     }
 }

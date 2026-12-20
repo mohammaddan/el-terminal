@@ -13,7 +13,10 @@ use gtk4::{
     ListView, Orientation, PasswordEntry, PolicyType, ScrolledWindow, SpinButton, Stack,
     StackSidebar, StackTransitionType, Switch, Widget, Window,
 };
+use crate::shortcuts;
+use crate::theme_editor::ThemeEditor;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// Open the Settings window.
@@ -61,27 +64,51 @@ pub fn open_settings_dialog(
     size_spin.set_value(current.font_size as f64);
     size_spin.set_digits(0);
 
-    add_page(
-        &pages,
-        "appearance",
-        "Appearance",
-        &[group(
-            None,
-            &[
-                row("Theme", Some("Colors of the window and the terminal"), &theme_dropdown),
-                row("Font", Some("Monospace fonts installed on this computer"), &font_button),
-                row(
-                    "Font size",
-                    Some("Ctrl+= and Ctrl+- zoom one pane without changing this"),
-                    &size_spin,
-                ),
-            ],
-        )],
+    let previous = current.clone();
+    let on_preview = Rc::new(on_preview);
+    let (colors, color_widgets) = ThemeEditor::build(
+        &current.style,
+        &current.theme,
+        clone!(
+            #[strong]
+            previous,
+            #[strong]
+            on_preview,
+            #[weak]
+            theme_dropdown,
+            move |style| {
+                let mut settings = previous.clone();
+                settings.theme = selected_theme(&theme_dropdown);
+                settings.style = style.clone();
+                on_preview(settings);
+            }
+        ),
     );
+    let mut appearance = vec![group(
+        None,
+        &[
+            row("Theme", Some("Colors of the window and the terminal"), &theme_dropdown),
+            row("Font", Some("Monospace fonts installed on this computer"), &font_button),
+            row(
+                "Font size",
+                Some("Ctrl+= and Ctrl+- zoom one pane without changing this"),
+                &size_spin,
+            ),
+        ],
+    )];
+    appearance.extend(color_widgets);
+    add_page(&pages, "appearance", "Appearance", &appearance);
 
     // Terminal
     let separators = switch(current.prompt_separators);
     let restore = switch(current.restore_session);
+    let restore_output = switch(current.restore_output);
+    restore_output.set_sensitive(current.restore_session);
+    restore.connect_active_notify(clone!(
+        #[weak]
+        restore_output,
+        move |switch| restore_output.set_sensitive(switch.is_active())
+    ));
     let shortcuts = switch(current.show_shortcuts);
     let osc52_labels: Vec<&str> = ClipboardWrite::ALL.iter().map(|c| c.label()).collect();
     let osc52_dropdown = DropDown::from_strings(&osc52_labels);
@@ -111,6 +138,11 @@ pub fn open_settings_dialog(
                         "Restore tabs and splits",
                         Some("Reopen the last window's layout and folders. Windows started with a command or folder start fresh."),
                         &restore,
+                    ),
+                    row(
+                        "Restore output and Ask chat",
+                        Some("What each pane showed (up to 2,000 lines) and the Ask conversation. Kept on disk, readable only by you, from closing until the next start."),
+                        &restore_output,
                     ),
                     row(
                         "Show shortcuts",
@@ -171,6 +203,10 @@ pub fn open_settings_dialog(
             hint("Each marks its tab. A desktop notification is also sent while the window is in the background."),
         ],
     );
+
+    // Keyboard
+    let (keyboard, keyboard_content) = KeyboardPage::build(&dialog, &pages, &current.shortcuts);
+    add_page(&pages, "keyboard", "Keyboard", &keyboard_content);
 
     // Ask AI
     let endpoint_entry = entry(&current.llm_endpoint, "https://api.openai.com/v1");
@@ -243,21 +279,14 @@ pub fn open_settings_dialog(
     dialog.set_child(Some(&root));
     dialog.set_default_widget(Some(&save));
 
-    let previous = current.clone();
     let committed = Rc::new(Cell::new(false));
-    let on_preview = Rc::new(on_preview);
 
     // Connect after set_selected so the initial value does not fire a preview.
+    // A new theme starts over from its own colors.
     theme_dropdown.connect_selected_notify(clone!(
         #[strong]
-        previous,
-        #[strong]
-        on_preview,
-        move |dropdown| {
-            let mut settings = previous.clone();
-            settings.apply_theme_preset(&selected_theme(dropdown));
-            on_preview(settings);
-        }
+        colors,
+        move |dropdown| colors.load_theme(&selected_theme(dropdown))
     ));
 
     // Closing any other way than Save puts the old theme back.
@@ -303,10 +332,8 @@ pub fn open_settings_dialog(
         dialog,
         move |_| {
             let mut settings = previous.clone();
-            let theme = selected_theme(&theme_dropdown);
-            if theme != settings.theme {
-                settings.apply_theme_preset(&theme);
-            }
+            settings.theme = selected_theme(&theme_dropdown);
+            settings.style = colors.style();
             settings.font_size = size_spin.value() as u32;
             settings.font_family = font_family.borrow().clone();
             settings.llm_endpoint = endpoint_entry.text().to_string();
@@ -315,11 +342,13 @@ pub fn open_settings_dialog(
             settings.ask_prefix = prefix_entry.text().to_string();
             settings.ask_share_terminal_context = share_ctx.is_active();
             settings.restore_session = restore.is_active();
+            settings.restore_output = restore_output.is_active();
             settings.notify_finished_commands = notify.is_active();
             settings.notify_after_secs = notify_spin.value() as u32;
             settings.notify_bell = bell.is_active();
             settings.show_shortcuts = shortcuts.is_active();
             settings.prompt_separators = separators.is_active();
+            settings.shortcuts = keyboard.overrides();
             settings.clipboard_write = ClipboardWrite::ALL
                 .get(osc52_dropdown.selected() as usize)
                 .copied()
@@ -416,7 +445,7 @@ fn add_page(stack: &Stack, name: &str, title: &str, children: &[Widget]) {
 }
 
 /// Rows in a rounded card, with an optional heading above it.
-fn group(title: Option<&str>, rows: &[Widget]) -> Widget {
+pub(crate) fn group(title: Option<&str>, rows: &[Widget]) -> Widget {
     let outer = GtkBox::new(Orientation::Vertical, 8);
     if let Some(title) = title {
         let label = Label::new(Some(title));
@@ -478,7 +507,7 @@ fn labels(title: &str, description: Option<&str>) -> GtkBox {
     text
 }
 
-fn hint(text: &str) -> Widget {
+pub(crate) fn hint(text: &str) -> Widget {
     let label = Label::new(Some(text));
     label.add_css_class("settings-hint");
     label.set_wrap(true);
@@ -589,4 +618,281 @@ fn find_descendant<T: IsA<Widget>>(root: &impl IsA<Widget>) -> Option<T> {
         }
     }
     None
+}
+
+/// One row on the Keyboard page.
+struct ShortcutRow {
+    action: &'static str,
+    button: Button,
+    reset: Button,
+}
+
+/// The Keyboard page: every window action with its shortcut. Click a
+/// shortcut, then press the new keys; Backspace turns it off, Escape cancels.
+struct KeyboardPage {
+    overrides: RefCell<BTreeMap<String, Vec<String>>>,
+    rows: Vec<ShortcutRow>,
+    /// Index of the row waiting for a key press.
+    recording: Cell<Option<usize>>,
+    message: Label,
+}
+
+impl KeyboardPage {
+    fn build(
+        dialog: &Window,
+        pages: &Stack,
+        current: &BTreeMap<String, Vec<String>>,
+    ) -> (Rc<Self>, Vec<Widget>) {
+        let mut rows = Vec::new();
+        let mut widgets = Vec::new();
+        for (action, title, _) in shortcuts::ACTIONS {
+            let button = Button::new();
+            button.add_css_class("settings-shortcut");
+            let reset = Button::from_icon_name("edit-undo-symbolic");
+            reset.add_css_class("settings-shortcut-reset");
+            reset.set_tooltip_text(Some("Back to the default"));
+            reset.set_valign(Align::Center);
+            let controls = GtkBox::new(Orientation::Horizontal, 6);
+            controls.append(&reset);
+            controls.append(&button);
+            button.set_size_request(180, -1);
+            let line = GtkBox::new(Orientation::Horizontal, 16);
+            line.add_css_class("settings-row");
+            let text = labels(title, None);
+            text.set_hexpand(true);
+            line.append(&text);
+            controls.set_valign(Align::Center);
+            line.append(&controls);
+            widgets.push(line.upcast::<Widget>());
+            rows.push(ShortcutRow {
+                action,
+                button,
+                reset,
+            });
+        }
+
+        let message = Label::new(None);
+        message.add_css_class("settings-hint");
+        message.add_css_class("settings-message");
+        // Hidden while empty, so it takes no room at the top of the page.
+        message.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
+        message.set_visible(false);
+        message.set_wrap(true);
+        message.set_xalign(0.0);
+
+        let page = Rc::new(Self {
+            overrides: RefCell::new(current.clone()),
+            rows,
+            recording: Cell::new(None),
+            message,
+        });
+
+        for (index, row) in page.rows.iter().enumerate() {
+            row.button.connect_clicked(clone!(
+                #[weak]
+                page,
+                move |_| page.start_recording(index)
+            ));
+            row.reset.connect_clicked(clone!(
+                #[weak]
+                page,
+                move |_| {
+                    let action = page.rows[index].action;
+                    page.recording.set(None);
+                    let defaults = {
+                        let mut overrides = page.overrides.borrow_mut();
+                        overrides.remove(action);
+                        shortcuts::accels_for(action, &overrides)
+                    };
+                    let taken = page.take_from_others(action, &defaults);
+                    page.message.set_text(&taken.unwrap_or_default());
+                    page.refresh();
+                }
+            ));
+        }
+
+        // Capture phase, so the key reaches us before Escape closes the
+        // window or Enter presses Save.
+        let keys = EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(clone!(
+            #[weak]
+            page,
+            #[weak]
+            dialog,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, code, mods| {
+                if page.recording.get().is_none() {
+                    return glib::Propagation::Proceed;
+                }
+                let display = WidgetExt::display(&dialog);
+                page.on_key(Some(&display), key, code, mods);
+                glib::Propagation::Stop
+            }
+        ));
+        dialog.add_controller(keys);
+
+        // Leaving the shortcut (another page, another field) stops recording,
+        // so keys typed elsewhere are never taken as a shortcut.
+        dialog.connect_focus_widget_notify(clone!(
+            #[weak]
+            page,
+            move |dialog| {
+                let Some(index) = page.recording.get() else {
+                    return;
+                };
+                let button = page.rows[index].button.clone().upcast::<Widget>();
+                if gtk4::prelude::GtkWindowExt::focus(dialog).as_ref() != Some(&button) {
+                    page.cancel();
+                }
+            }
+        ));
+        pages.connect_visible_child_notify(clone!(
+            #[weak]
+            page,
+            move |_| page.cancel()
+        ));
+
+        let reset_all = Button::with_label("Reset All");
+        reset_all.add_css_class("settings-btn");
+        reset_all.set_halign(Align::Start);
+        reset_all.connect_clicked(clone!(
+            #[weak]
+            page,
+            move |_| {
+                page.overrides.borrow_mut().clear();
+                page.recording.set(None);
+                page.message.set_text("");
+                page.refresh();
+            }
+        ));
+
+        page.refresh();
+        let content = vec![
+            page.message.clone().upcast(),
+            group(None, &widgets),
+            hint("Click a shortcut and press the new keys. Backspace turns it off; Escape cancels. Zoom (Ctrl+= / Ctrl+-) and prompt jumps (Ctrl+Shift+Up / Down) are fixed."),
+            reset_all.upcast(),
+        ];
+        (page, content)
+    }
+
+    fn cancel(&self) {
+        if self.recording.take().is_some() {
+            self.refresh();
+        }
+    }
+
+    /// Remove `accels` from every other action that uses one of them. The
+    /// message to show, if any were taken.
+    fn take_from_others(&self, action: &str, accels: &[String]) -> Option<String> {
+        let mut overrides = self.overrides.borrow_mut();
+        let mut notes = Vec::new();
+        for accel in accels {
+            if let Some(other) = shortcuts::conflict(action, accel, &overrides) {
+                let kept: Vec<String> = shortcuts::accels_for(other, &overrides)
+                    .into_iter()
+                    .filter(|a| !shortcuts::same(a, accel))
+                    .collect();
+                overrides.insert(other.to_string(), kept);
+                notes.push(format!(
+                    "{} was used by {}, which no longer has it.",
+                    shortcuts::label(accel),
+                    shortcuts::title(other)
+                ));
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
+
+    fn start_recording(&self, index: usize) {
+        self.recording.set(Some(index));
+        self.message.set_text("");
+        self.refresh();
+    }
+
+    fn on_key(
+        &self,
+        display: Option<&gtk4::gdk::Display>,
+        key: gtk4::gdk::Key,
+        code: u32,
+        mods: gtk4::gdk::ModifierType,
+    ) {
+        use gtk4::gdk::Key;
+        let Some(index) = self.recording.get() else {
+            return;
+        };
+        let action = self.rows[index].action;
+        let plain = shortcuts::significant(mods).is_empty();
+        if key == Key::Escape && plain {
+            self.recording.set(None);
+            self.refresh();
+            return;
+        }
+        if matches!(key, Key::BackSpace | Key::Delete) && plain {
+            self.overrides.borrow_mut().insert(action.to_string(), Vec::new());
+            self.recording.set(None);
+            self.message.set_text(&format!("{} has no shortcut now.", shortcuts::title(action)));
+            self.refresh();
+            return;
+        }
+        // A modifier on its own: keep waiting for the rest.
+        let Some(accel) = shortcuts::accel_from_press(display, key, code, mods) else {
+            return;
+        };
+        if !shortcuts::is_usable(&accel) {
+            self.message
+                .set_text("Hold Ctrl, Alt or Super with the key, so typing still reaches the shell.");
+            return;
+        }
+        if shortcuts::is_reserved(&accel) {
+            self.message.set_text(&format!(
+                "{} is kept for zoom or jumping between commands. Try another key.",
+                shortcuts::label(&accel)
+            ));
+            return;
+        }
+        let taken = self.take_from_others(action, std::slice::from_ref(&accel));
+        self.overrides
+            .borrow_mut()
+            .insert(action.to_string(), vec![accel.clone()]);
+        self.recording.set(None);
+        let notes: Vec<String> = [taken, shortcuts::shell_warning(&accel)]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.message.set_text(&notes.join(" "));
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        let overrides = self.overrides.borrow();
+        for (index, row) in self.rows.iter().enumerate() {
+            if self.recording.get() == Some(index) {
+                row.button.set_label("Press keys…");
+                row.button.add_css_class("recording");
+            } else {
+                let accels = shortcuts::accels_for(row.action, &overrides);
+                let text = accels
+                    .first()
+                    .map(|a| shortcuts::label(a))
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| "None".into());
+                row.button.set_label(&text);
+                row.button.remove_css_class("recording");
+                if accels.is_empty() {
+                    row.button.add_css_class("unset");
+                } else {
+                    row.button.remove_css_class("unset");
+                }
+            }
+            row.reset.set_opacity(if overrides.contains_key(row.action) { 1.0 } else { 0.0 });
+            row.reset.set_sensitive(overrides.contains_key(row.action));
+        }
+    }
+
+    fn overrides(&self) -> BTreeMap<String, Vec<String>> {
+        self.overrides.borrow().clone()
+    }
 }

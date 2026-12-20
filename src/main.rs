@@ -17,9 +17,11 @@ mod search_bar;
 mod session;
 mod settings;
 mod settings_ui;
+mod shortcuts;
 mod tab_bar;
 mod terminal_links;
 mod terminal_tab;
+mod theme_editor;
 mod welcome;
 
 use gtk4::gio;

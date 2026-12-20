@@ -29,14 +29,18 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Jump between earlier commands in the scrollback with `Ctrl+Shift+↑` / `↓`. Each line you press Enter on at the shell prompt is remembered, so this works in any shell without setup; lines typed inside programs like vim or ssh aren't marked
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
-- Theme presets: Glass Dark, Nord, Solarized Dark, Light
+- Theme presets: Glass Dark, Nord, Solarized Dark, Light and many base16 themes
+- **Appearance → Terminal colors / Window colors**: change any of the theme's colors (terminal text and background, the 16-color palette, interface text, accent, links, warnings, errors, window background). Changes preview live and are kept with your settings; **Reset Colors to Theme** goes back, and choosing another theme starts over from its colors
+- **Keyboard**: change the shortcut of any window action. Click a shortcut and press the new keys (they must include Ctrl, Alt or Super); Backspace turns it off, Escape cancels. A key already in use moves to the new action, and the page says which one lost it. The command palette and menus show your keys. Zoom and prompt jumps stay fixed
 - Font family and size
 - OpenAI-compatible LLM: endpoint, API key, model
 - In-shell Ask prefix (default `??`)
 - Opt-in **Share terminal context with Ask AI** (off by default)
 - **Startup → Restore tabs and splits from last session** (on by default): closing a window saves its tabs, splits, divider positions, focused pane and each shell's folder to `~/.config/el-terminal/session.json`; the next start reopens them. Only the first window restores (others start fresh), and launches with `--command` or `--working-directory` never restore. Running programs are not restarted, only shells in the same folders.
+- **Startup → Restore output and Ask chat** (on by default): each pane also gets back what it showed (up to 2,000 lines, as plain text) above a dim *restored from last session* line, and the Ask panel gets its conversation back, ready for follow-ups. Both are kept in `~/.local/state/el-terminal/scrollback/`, readable only by you, from closing the window until the next start, which deletes it; turning the setting off deletes it too
 - **Notifications → Notify when a long command finishes in another tab** (on by default, after 10 s): when a command ends in a tab you're not looking at, its tab gets a highlighted dot; if the window is in the background you also get a desktop notification with the command, how long it took and the tab. Detection follows the shell's foreground process, so it works in any shell without setup; jobs suspended with Ctrl+Z don't count.
 - **Notifications → Notify when a program rings the bell in another tab** (on by default): a bell in a tab you're not looking at marks it the same way, with a desktop notification if the window is in the background (at most one every 3 s per tab)
+- Clicking a desktop notification raises the window and switches to its tab
 - **Clipboard → Programs copying**: whether programs may set the clipboard with OSC 52 (Codex, vim, tmux over SSH): *Ask each time* (default), *Always allow*, or *Never allow*. The prompt shows which tab is asking and a preview of the text, and offers *Always Allow in This Tab*. Your own Copy is never blocked.
 - Stored at `~/.config/el-terminal/settings.json`
 
@@ -77,6 +81,8 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the focused pane in / out / reset |
 | `Ctrl+scroll` | Zoom the pane under the mouse |
 | `?? …` + Enter | In-shell Ask (prefix configurable) |
+
+These are the defaults. Change any window shortcut in **Settings → Keyboard**.
 
 ![Screenshot](image3.png)
 
@@ -212,6 +218,10 @@ src/
   llm.rs           # OpenAI-compatible chat client (stream + non-stream)
   settings.rs      # persisted settings model
   settings_ui.rs   # Settings dialog
+  shortcuts.rs     # keyboard shortcuts: defaults, overrides, key matching
+  theme_editor.rs  # color editing on the Appearance page
+  session.rs       # session restore (layout, pane output, Ask conversation)
+  notify.rs        # desktop notifications and their clicks
   blur.rs          # Wayland compositor backdrop blur
   tab_bar.rs       # pill tabs / chrome widgets
   terminal_tab.rs  # VTE session + palette + font

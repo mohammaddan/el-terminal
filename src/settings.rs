@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -349,6 +350,10 @@ fn default_notify_bell() -> bool {
     true
 }
 
+fn default_restore_output() -> bool {
+    true
+}
+
 fn default_notify_after_secs() -> u32 {
     NOTIFY_AFTER_SECS_DEFAULT
 }
@@ -373,6 +378,9 @@ pub struct AppSettings {
     /// Reopen the last window's tabs, splits and directories on startup.
     #[serde(default = "default_restore_session")]
     pub restore_session: bool,
+    /// Also bring back what each pane showed and the Ask conversation.
+    #[serde(default = "default_restore_output")]
+    pub restore_output: bool,
     /// Notify when a long command finishes in a tab you're not looking at.
     #[serde(default = "default_notify_finished_commands")]
     pub notify_finished_commands: bool,
@@ -391,6 +399,10 @@ pub struct AppSettings {
     /// Active theme style (UI + chrome + VTE). Missing on old configs → preset for `theme`.
     #[serde(default = "default_theme_style")]
     pub style: ThemeStyle,
+    /// Shortcuts changed in Settings: window action → accelerators. An empty
+    /// list turns the action's shortcut off. Unlisted actions use defaults.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for AppSettings {
@@ -408,11 +420,13 @@ impl Default for AppSettings {
             ask_share_terminal_context: false,
             clipboard_write: ClipboardWrite::Ask,
             restore_session: true,
+            restore_output: true,
             notify_finished_commands: true,
             notify_after_secs: NOTIFY_AFTER_SECS_DEFAULT,
             notify_bell: true,
             prompt_separators: true,
             show_shortcuts: true,
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -445,18 +459,7 @@ impl AppSettings {
         }
         self.notify_after_secs = self.notify_after_secs.clamp(1, NOTIFY_AFTER_SECS_MAX);
         self.style.normalize();
-    }
-
-    /// Apply a named theme preset, replacing `style` with that pack.
-    pub fn apply_theme_preset(&mut self, theme_id: &str) {
-        let id = if theme_by_id(theme_id).is_some() {
-            theme_id.to_string()
-        } else {
-            default_theme_id()
-        };
-        self.theme = id.clone();
-        self.style = ThemeStyle::preset(&id);
-        self.style.normalize();
+        crate::shortcuts::normalize(&mut self.shortcuts);
     }
 
     pub fn font_description(&self) -> String {

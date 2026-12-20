@@ -4,10 +4,15 @@
 //! Talks to `org.freedesktop.Notifications` directly. GTK's own notification
 //! API expects a uniquely registered application, and El-Terminal runs one
 //! process per window, so the plain D-Bus call is the dependable route.
+//!
+//! Clicking a notification sends `ActionInvoked` to every client on the bus;
+//! each window acts only on ids it sent itself (see [`listen`]).
 
 use gtk4::gio;
 use gtk4::glib::{self, variant::ToVariant, Variant};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 const BUS_NAME: &str = "org.freedesktop.Notifications";
@@ -29,7 +34,8 @@ pub fn send(summary: &str, body: &str, replaces: u32, on_id: impl FnOnce(u32) + 
         "el-terminal",
         summary,
         body,
-        Vec::<String>::new(),
+        // "default" is what a click on the notification itself invokes.
+        vec!["default".to_string(), "Show".to_string()],
         hints,
         -1i32,
     )
@@ -71,6 +77,46 @@ pub fn close(id: u32) {
         -1,
         None::<&gio::Cancellable>,
         |_| {},
+    );
+}
+
+/// Call `on_click(id, activation_token)` when the user clicks a notification
+/// (any app's: the caller checks the id is its own). The token, when the
+/// server sends one, lets the window take focus on Wayland.
+pub fn listen(on_click: impl Fn(u32, Option<String>) + 'static) {
+    let Some(bus) = session_bus() else {
+        return;
+    };
+    // Servers send ActivationToken just before ActionInvoked.
+    let tokens: Rc<RefCell<HashMap<u32, String>>> = Rc::default();
+    let pending = tokens.clone();
+    bus.signal_subscribe(
+        None,
+        Some(INTERFACE),
+        Some("ActivationToken"),
+        Some(OBJECT_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, params| {
+            if let Some((id, token)) = params.get::<(u32, String)>() {
+                pending.borrow_mut().insert(id, token);
+            }
+        },
+    );
+    bus.signal_subscribe(
+        None,
+        Some(INTERFACE),
+        Some("ActionInvoked"),
+        Some(OBJECT_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, params| {
+            let Some((id, _action)) = params.get::<(u32, String)>() else {
+                return;
+            };
+            let token = tokens.borrow_mut().remove(&id);
+            on_click(id, token);
+        },
     );
 }
 

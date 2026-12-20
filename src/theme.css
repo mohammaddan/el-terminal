@@ -347,6 +347,71 @@ popover.menu modelbutton:hover {
   background-color: alpha(@accent_green, 0.40);
 }
 
+/* Color editing */
+.settings-color > button,
+.settings-swatch > button {
+  background-image: none;
+  background-color: alpha(@fg_primary, 0.06);
+  border: 1px solid @border_subtle;
+  border-radius: 8px;
+  box-shadow: none;
+  padding: 4px;
+}
+
+.settings-color > button {
+  min-width: 56px;
+  min-height: 24px;
+}
+
+.settings-swatch > button {
+  min-width: 28px;
+  min-height: 22px;
+  padding: 3px;
+}
+
+/* Keyboard page */
+.settings-shortcut {
+  background-image: none;
+  background-color: alpha(@fg_primary, 0.06);
+  border: 1px solid @border_subtle;
+  border-radius: 8px;
+  box-shadow: none;
+  color: @fg_primary;
+  font-family: monospace;
+  min-height: 30px;
+}
+
+.settings-shortcut:hover {
+  background-color: alpha(@fg_primary, 0.10);
+}
+
+.settings-shortcut.recording {
+  background-color: alpha(@accent_blue, 0.22);
+  border-color: @accent_blue;
+}
+
+.settings-shortcut.unset {
+  color: @fg_muted;
+}
+
+.settings-message {
+  color: @warning;
+}
+
+.settings-shortcut-reset {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: @fg_muted;
+  min-height: 24px;
+  min-width: 24px;
+  padding: 2px;
+}
+
+.settings-shortcut-reset:hover {
+  color: @fg_primary;
+}
+
 /* Ask side panel */
 .ask-panel {
   background-color: @ask_panel_bg;

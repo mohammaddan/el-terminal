@@ -194,6 +194,42 @@ impl AskPanel {
         self.set_visible(!self.is_visible());
     }
 
+    /// The conversation so far, oldest first.
+    pub fn history(&self) -> Vec<llm::Turn> {
+        self.history.borrow().clone()
+    }
+
+    /// Show a conversation saved by the last session, ready for follow-ups.
+    pub fn restore(
+        &self,
+        turns: Vec<llm::Turn>,
+        get_terminal: impl Fn() -> Option<Terminal> + 'static,
+    ) {
+        self.new_chat();
+        let get_terminal = Rc::new(get_terminal);
+        for turn in &turns {
+            self.begin_turn(&turn.question);
+            match llm::parse_reply(&turn.answer) {
+                Ok(reply) => {
+                    let get_terminal = get_terminal.clone();
+                    self.show_reply(reply, move || get_terminal());
+                }
+                Err(_) => {
+                    let label = Label::new(Some(turn.answer.trim()));
+                    label.set_wrap(true);
+                    label.set_xalign(0.0);
+                    label.set_selectable(true);
+                    label.add_css_class("ask-text");
+                    self.reply_box().append(&label);
+                }
+            }
+        }
+        let extra = turns.len().saturating_sub(MAX_TURNS);
+        *self.history.borrow_mut() = turns[extra..].to_vec();
+        self.update_placeholder();
+        self.set_status("Earlier conversation. Ask a follow-up, or + for a new chat.");
+    }
+
     /// Forget the conversation and clear it from the panel.
     pub fn new_chat(&self) {
         self.history.borrow_mut().clear();

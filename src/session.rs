@@ -4,11 +4,16 @@
 //! it closes, so the last window closed wins, like a browser. Only a window
 //! started while no other El-Terminal is running restores it; otherwise every
 //! new window would reopen the same tabs.
+//!
+//! What each pane showed is kept apart from the layout, one file per pane in
+//! the state directory (`~/.local/state/el-terminal/scrollback`), readable
+//! only by you, and deleted once it has been restored.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const SESSION_VERSION: u32 = 1;
@@ -18,6 +23,12 @@ const SESSION_VERSION: u32 = 1;
 const MAX_TABS: usize = 32;
 const MAX_PANES_PER_TAB: usize = 16;
 const MAX_DEPTH: usize = 8;
+/// Ask conversation turns kept with the session (as many as Ask sends).
+const MAX_ASK_TURNS: usize = 8;
+
+/// Most of a pane's output kept for the next start.
+pub const OUTPUT_MAX_LINES: usize = 2000;
+pub const OUTPUT_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -53,6 +64,9 @@ pub enum Node {
         /// Directory the shell was in, when the terminal reported one (OSC 7).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        /// File (in [`output_dir`]) holding what the pane showed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     Split {
         direction: SplitDirection,
@@ -71,6 +85,14 @@ impl Node {
         }
     }
 
+    /// Saved output file of the first pane (top left).
+    pub fn first_pane_output(&self) -> Option<&str> {
+        match self {
+            Node::Pane { output, .. } => output.as_deref(),
+            Node::Split { start, .. } => start.first_pane_output(),
+        }
+    }
+
     fn depth(&self) -> usize {
         match self {
             Node::Pane { .. } => 1,
@@ -82,9 +104,12 @@ impl Node {
     /// default directory) and keep ratios in a usable range.
     fn sanitize(&mut self) {
         match self {
-            Node::Pane { cwd } => {
+            Node::Pane { cwd, output } => {
                 if cwd.as_deref().is_some_and(|dir| !Path::new(dir).is_dir()) {
                     *cwd = None;
+                }
+                if output.as_deref().is_some_and(|name| !is_output_name(name)) {
+                    *output = None;
                 }
             }
             Node::Split {
@@ -174,6 +199,136 @@ pub fn clear() {
     let _ = fs::remove_file(session_path());
 }
 
+/// Where pane output is kept between runs.
+pub fn output_dir() -> PathBuf {
+    dirs::state_dir()
+        .unwrap_or_else(config_dir)
+        .join("el-terminal")
+        .join("scrollback")
+}
+
+/// Names we write ourselves (`pane-3.txt`); anything else in a session file
+/// is ignored, so it can never point outside [`output_dir`].
+fn is_output_name(name: &str) -> bool {
+    name.strip_prefix("pane-")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Replace the saved pane output with `outputs` (file name, text) and the
+/// Ask conversation with `ask`. Files are readable only by you.
+pub fn save_outputs(outputs: &[(String, String)], ask: &[crate::llm::Turn]) -> Result<(), String> {
+    clear_outputs();
+    if outputs.is_empty() && ask.is_empty() {
+        return Ok(());
+    }
+    let dir = output_dir();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| e.to_string())?;
+    for (name, text) in outputs {
+        if !is_output_name(name) {
+            continue;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(name))
+            .map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    if !ask.is_empty() {
+        let json = serde_json::to_string(ask).map_err(|e| e.to_string())?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(ASK_FILE))
+            .map_err(|e| e.to_string())?;
+        file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+const ASK_FILE: &str = "ask.json";
+
+/// The Ask conversation saved with the pane output, newest turns kept.
+pub fn load_ask() -> Vec<crate::llm::Turn> {
+    let mut turns: Vec<crate::llm::Turn> = fs::read_to_string(output_dir().join(ASK_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let extra = turns.len().saturating_sub(MAX_ASK_TURNS);
+    turns.drain(..extra);
+    turns
+}
+
+/// Saved output for one pane, cleaned up for feeding back to a terminal.
+pub fn load_output(name: &str) -> Option<String> {
+    if !is_output_name(name) {
+        return None;
+    }
+    let raw = fs::read_to_string(output_dir().join(name)).ok()?;
+    let text = clean_output(&raw);
+    (!text.is_empty()).then_some(text)
+}
+
+/// Delete all saved pane output.
+pub fn clear_outputs() {
+    let _ = fs::remove_dir_all(output_dir());
+}
+
+/// The end of `text`, at most `max_lines` lines and `max_bytes` bytes, cut at
+/// a line start, without blank lines at either end.
+pub fn tail_output(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    let text = text.trim_end();
+    // Drop whole blank lines at the top, keeping the first line's indent.
+    let first_text = text
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map_or(text.len(), |(i, _)| i);
+    let text = &text[text[..first_text].rfind('\n').map_or(0, |i| i + 1)..];
+    let mut start = text.len();
+    let mut kept = 0;
+    let mut end = text.len();
+    while kept < max_lines {
+        let line_start = text[..end].rfind('\n').map_or(0, |i| i + 1);
+        if text.len() - line_start > max_bytes {
+            break;
+        }
+        start = line_start;
+        kept += 1;
+        if line_start == 0 {
+            break;
+        }
+        end = line_start - 1;
+    }
+    if kept == 0 && max_lines > 0 {
+        // The last line alone is too long: keep its end.
+        let mut cut = text.len().saturating_sub(max_bytes);
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        start = cut;
+    }
+    text[start..].to_string()
+}
+
+/// Plain text only: no escape sequences or other control characters, so a
+/// saved file can only ever show text.
+fn clean_output(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    tail_output(&cleaned, OUTPUT_MAX_LINES, OUTPUT_MAX_BYTES)
+}
+
 /// Held for the life of the window. Every running El-Terminal holds a shared
 /// lock on one file, so a new process can tell whether it is the only one.
 pub struct InstanceLock {
@@ -252,6 +407,7 @@ mod tests {
     fn pane(cwd: Option<&str>) -> Node {
         Node::Pane {
             cwd: cwd.map(str::to_string),
+            output: None,
         }
     }
 
@@ -342,6 +498,49 @@ mod tests {
         let loaded = parse(&json).unwrap();
         assert_eq!(loaded.tabs.len(), 1);
         assert_eq!(loaded.tabs[0].root, pane(None));
+    }
+
+    #[test]
+    fn old_sessions_load_and_new_fields_round_trip() {
+        // A v1.15 file: no output.
+        let old = r#"{"version":1,"active_tab":0,"tabs":[{"focused_pane":0,"root":{"type":"pane"}}]}"#;
+        assert_eq!(parse(old).unwrap().tabs[0].root, pane(None));
+
+        let session = Session::new(
+            0,
+            vec![TabLayout {
+                focused_pane: 0,
+                root: Node::Pane {
+                    cwd: None,
+                    output: Some("pane-0.txt".into()),
+                },
+                title: None,
+            }],
+        );
+        let loaded = parse(&serde_json::to_string(&session).unwrap()).unwrap();
+        assert_eq!(loaded.tabs, session.tabs);
+    }
+
+    #[test]
+    fn output_names_cannot_leave_the_output_dir() {
+        assert!(is_output_name("pane-12.txt"));
+        for bad in ["../x.txt", "pane-.txt", "pane-1/../../x.txt", "pane-1.txt.bak", "x.txt"] {
+            assert!(!is_output_name(bad), "{bad}");
+        }
+        let json = r#"{"version":1,"active_tab":0,"tabs":[{"focused_pane":0,"root":{"type":"pane","output":"../../.ssh/id_rsa"}}]}"#;
+        assert_eq!(parse(json).unwrap().tabs[0].root, pane(None));
+    }
+
+    #[test]
+    fn output_keeps_the_last_lines_and_bytes() {
+        let text = "one\ntwo\nthree\nfour\n\n\n";
+        assert_eq!(tail_output(text, 2, 1000), "three\nfour");
+        assert_eq!(tail_output(text, 100, 1000), "one\ntwo\nthree\nfour");
+        assert_eq!(tail_output(text, 100, 10), "three\nfour");
+        assert_eq!(tail_output("abcdef", 100, 3), "def");
+        assert_eq!(tail_output("\n  \n\n  indented\nx", 100, 1000), "  indented\nx");
+        assert_eq!(tail_output("ééé", 100, 3), "é");
+        assert_eq!(clean_output("a\x1b[31mred\x07\r\nb\tc"), "a[31mred\nb\tc");
     }
 
     #[test]
