@@ -32,6 +32,7 @@ jobs:
             pkg-config \
             libgtk-4-dev \
             libvte-2.91-gtk4-dev \
+            xdotool \
             xvfb
 
       - name: Cache cargo
@@ -54,3 +55,8 @@ jobs:
       # terminals and ends their shells) run too instead of skipping.
       - name: Test
         run: xvfb-run -a env -u WAYLAND_DISPLAY GDK_BACKEND=x11 cargo test --locked
+
+      # Drives a real window: a profile's panes, typing, copy mode, Find in
+      # All Tabs and session save, checked through files the shells write.
+      - name: UI smoke test
+        run: tests/ui-smoke.sh target/debug/el-terminal

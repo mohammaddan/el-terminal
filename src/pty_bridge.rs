@@ -21,6 +21,15 @@ use vte4::{Pty, PtyFlags, Terminal};
 
 const READ_CHUNK: usize = 8192;
 const MAX_QUEUE: usize = 4 * 1024 * 1024;
+/// Output waiting for VTE beyond which the shell isn't read. VTE's drawing
+/// is the limit anyway, and a short queue means little is left to draw after
+/// Ctrl+C stops a flood.
+const OUTPUT_BACKLOG: usize = 64 * 1024;
+/// While output flows, the foreground process, line editor state and window
+/// size are checked at most this often instead of on every pass.
+const BUSY_CHECK_EVERY: Duration = Duration::from_millis(25);
+/// Reads in a row from the shell in one pass.
+const MAX_READS_PER_PASS: usize = 64;
 
 extern "C" {
     fn vte_get_major_version() -> u32;
@@ -394,8 +403,8 @@ fn run_bridge(
     on_event: impl Fn(BridgeEvent),
 ) {
     let mut commands = CommandTracker::new(shell_pid);
-    let mut to_vte = Vec::new();
-    let mut to_shell = Vec::new();
+    let mut to_vte = Queue::default();
+    let mut to_shell = Queue::default();
     let mut osc = Osc52Sniffer::default();
     let mut gap = PromptGap::default();
     let mut screen = AltScreen::default();
@@ -406,16 +415,22 @@ fn run_bridge(
     // been handed to VTE, so a command's last output is not lost.
     let mut shell_done = false;
     let mut last_activity = Instant::now();
+    // When the foreground process and friends were last checked, and
+    // whether anything happened since.
+    let mut last_check: Option<Instant> = None;
+    let mut unchecked = true;
 
     loop {
         if shell_done && to_vte.is_empty() {
             break;
         }
-        sync_winsize(
-            vte_master.as_raw_fd(),
-            shell_master.as_raw_fd(),
-            &mut last_winsize,
-        );
+        if last_check.is_none() {
+            sync_winsize(
+                vte_master.as_raw_fd(),
+                shell_master.as_raw_fd(),
+                &mut last_winsize,
+            );
+        }
 
         let mut fds = [
             libc::pollfd {
@@ -444,17 +459,27 @@ fn run_bridge(
                 revents: 0,
             },
         ];
-        if to_vte.len() >= MAX_QUEUE {
+        if to_vte.len() >= OUTPUT_BACKLOG {
             fds[0].events &= !libc::POLLIN;
         }
         if to_shell.len() >= MAX_QUEUE {
             fds[1].events &= !libc::POLLIN;
         }
 
-        let timeout = poll_timeout(
+        let mut timeout = poll_timeout(
             shell_done || shell_foreground.load(Ordering::Relaxed),
             last_activity.elapsed(),
         );
+        if unchecked {
+            // Something happened since the last check: make sure one follows
+            // soon even if everything goes quiet now.
+            let due = last_check.map_or(Duration::ZERO, |at| {
+                BUSY_CHECK_EVERY.saturating_sub(at.elapsed())
+            });
+            let due = due.as_millis().max(1) as i32;
+            timeout = if timeout < 0 { due } else { timeout.min(due) };
+        }
+
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -466,6 +491,7 @@ fn run_bridge(
 
         if fds.iter().any(|fd| fd.revents != 0) {
             last_activity = Instant::now();
+            unchecked = true;
         }
 
         if fds[2].revents != 0 {
@@ -485,24 +511,39 @@ fn run_bridge(
         let shell_events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
         if fds[0].revents & libc::POLLNVAL != 0 {
             shell_done = true;
-        } else if fds[0].revents & shell_events != 0 && to_vte.len() < MAX_QUEUE {
-            match read_fd(shell_master.as_raw_fd(), &mut scratch) {
-                Ok(0) => shell_done = true,
-                Ok(n) => {
-                    for text in osc.push(&scratch[..n]) {
-                        on_event(BridgeEvent::Clipboard(text));
+        } else if fds[0].revents & shell_events != 0 && to_vte.len() < OUTPUT_BACKLOG {
+            // Read until the kernel has nothing more (or VTE has plenty), so
+            // fast output comes in large pieces.
+            for _ in 0..MAX_READS_PER_PASS {
+                match read_fd(shell_master.as_raw_fd(), &mut scratch) {
+                    Ok(0) => {
+                        shell_done = true;
+                        break;
                     }
-                    screen.push(&scratch[..n]);
-                    alt_screen.store(screen.active(), Ordering::Relaxed);
-                    let enabled = PROMPT_GAPS.load(Ordering::Relaxed)
-                        && foreground_pgrp(shell_master.as_raw_fd()) == shell_pid;
-                    let columns = usize::from(last_winsize.1);
-                    gap.copy(&scratch[..n], columns, enabled, &mut to_vte);
-                    prompt_lines.store(gap.prompt_lines(), Ordering::Relaxed);
+                    Ok(n) => {
+                        for text in osc.push(&scratch[..n]) {
+                            on_event(BridgeEvent::Clipboard(text));
+                        }
+                        screen.push(&scratch[..n]);
+                        alt_screen.store(screen.active(), Ordering::Relaxed);
+                        let enabled = || {
+                            PROMPT_GAPS.load(Ordering::Relaxed)
+                                && foreground_pgrp(shell_master.as_raw_fd()) == shell_pid
+                        };
+                        let columns = usize::from(last_winsize.1);
+                        gap.copy_with(&scratch[..n], columns, enabled, to_vte.tail());
+                        prompt_lines.store(gap.prompt_lines(), Ordering::Relaxed);
+                        if to_vte.len() >= OUTPUT_BACKLOG {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        shell_done = true;
+                        break;
+                    }
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => shell_done = true,
             }
         }
         if fds[1].revents & libc::POLLIN != 0 {
@@ -523,7 +564,7 @@ fn run_bridge(
                             *slot = Some(cwd);
                         }
                     }
-                    to_shell.extend_from_slice(&scratch[..n]);
+                    to_shell.tail().extend_from_slice(&scratch[..n]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -541,8 +582,19 @@ fn run_bridge(
             // Nothing can reach the shell any more.
             shell_foreground.store(false, Ordering::Relaxed);
             to_shell.clear();
-        } else {
-            // Checked every pass, so a finish is seen within one poll timeout.
+        } else if rc == 0
+            || fds[2].revents != 0
+            || last_check.is_none_or(|at| at.elapsed() >= BUSY_CHECK_EVERY)
+        {
+            // While output flows this runs every BUSY_CHECK_EVERY, not on
+            // every pass; a quiet relay checks on each timeout.
+            last_check = Some(Instant::now());
+            unchecked = false;
+            sync_winsize(
+                vte_master.as_raw_fd(),
+                shell_master.as_raw_fd(),
+                &mut last_winsize,
+            );
             let foreground = foreground_pgrp(shell_master.as_raw_fd());
             shell_foreground.store(foreground == shell_pid, Ordering::Relaxed);
             line.editing.store(
@@ -597,14 +649,61 @@ fn wake_requests_stop(fd: i32) -> bool {
     }
 }
 
-fn drain(buf: &mut Vec<u8>, fd: i32) -> bool {
-    if buf.is_empty() {
+/// Bytes waiting to be written. Written bytes are dropped from the front by
+/// moving a mark, not the rest of the queue, so a write costs the same
+/// however much is waiting.
+#[derive(Default)]
+struct Queue {
+    bytes: Vec<u8>,
+    /// Start of what is still to be written.
+    head: usize,
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        self.bytes.len() - self.head
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.bytes[self.head..]
+    }
+
+    /// Where to append new bytes.
+    fn tail(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.head += n;
+        if self.head == self.bytes.len() {
+            self.bytes.clear();
+            self.head = 0;
+        } else if self.head >= 64 * 1024 && self.head >= self.len() {
+            // Reclaim the written front once it outweighs what is left, so
+            // each byte is moved at most once on average.
+            self.bytes.drain(..self.head);
+            self.head = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.head = 0;
+    }
+}
+
+fn drain(queue: &mut Queue, fd: i32) -> bool {
+    if queue.is_empty() {
         return true;
     }
-    match write_fd(fd, buf) {
+    match write_fd(fd, queue.pending()) {
         Ok(0) => false,
         Ok(n) => {
-            buf.drain(..n);
+            queue.consume(n);
             true
         }
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
@@ -1096,5 +1195,33 @@ mod tests {
             out.extend_from_slice(&buf[..n]);
         }
         assert_eq!(String::from_utf8_lossy(&out), "last-words");
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::Queue;
+
+    #[test]
+    fn a_queue_hands_out_bytes_in_order_across_compactions() {
+        let mut queue = Queue::default();
+        let mut expected = Vec::new();
+        let mut got = Vec::new();
+        let mut next = 0u8;
+        for round in 0..2000 {
+            for _ in 0..(round % 7) * 100 + 50 {
+                queue.tail().push(next);
+                expected.push(next);
+                next = next.wrapping_add(1);
+            }
+            let take = (round * 37 % 900).min(queue.len());
+            got.extend_from_slice(&queue.pending()[..take]);
+            queue.consume(take);
+            assert_eq!(queue.len(), expected.len() - got.len());
+        }
+        got.extend_from_slice(queue.pending());
+        assert_eq!(got, expected);
+        queue.clear();
+        assert!(queue.is_empty());
     }
 }

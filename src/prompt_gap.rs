@@ -18,8 +18,8 @@ pub struct PromptGap {
     spaces: usize,
     /// How much of `PADDING_END` has followed a long enough run.
     matched: usize,
-    /// Last bytes seen, to spot a screen clear.
-    tail: [u8; 4],
+    /// Last four bytes seen, to spot a screen clear.
+    tail: u32,
     /// Nothing but the prompt is on screen: it needs no gap above it.
     fresh: bool,
     /// Line breaks in the latest prompt, counted until typing starts.
@@ -32,7 +32,7 @@ impl Default for PromptGap {
         Self {
             spaces: 0,
             matched: 0,
-            tail: [0; 4],
+            tail: 0,
             fresh: true,
             prompt_breaks: 0,
             counting: false,
@@ -44,11 +44,28 @@ impl PromptGap {
     /// Append `chunk` to `out`, with a line break added where a zsh prompt
     /// starts. Sequences may be split across chunks. With `enabled` false the
     /// bytes pass through unchanged.
+    #[cfg(test)]
     pub fn copy(&mut self, chunk: &[u8], columns: usize, enabled: bool, out: &mut Vec<u8>) {
-        for &byte in chunk {
-            out.push(byte);
+        self.copy_with(chunk, columns, || enabled, out);
+    }
+
+    /// Like `copy`, asking `enabled` only when a prompt starts, since
+    /// finding out can cost a system call.
+    pub fn copy_with(
+        &mut self,
+        chunk: &[u8],
+        columns: usize,
+        mut enabled: impl FnMut() -> bool,
+        out: &mut Vec<u8>,
+    ) {
+        out.reserve(chunk.len());
+        // Bytes are copied in runs; only an added line break splits one.
+        let mut copied = 0;
+        for (i, &byte) in chunk.iter().enumerate() {
             if self.prompt_starts_after(byte, columns) {
-                if enabled && !self.fresh {
+                if !self.fresh && enabled() {
+                    out.extend_from_slice(&chunk[copied..=i]);
+                    copied = i + 1;
                     // zsh leaves the row filled with spaces; erase them, or
                     // it wraps into several rows when the pane narrows.
                     out.extend_from_slice(b"\x1b[K\r\n");
@@ -60,6 +77,7 @@ impl PromptGap {
                 self.prompt_breaks += 1;
             }
         }
+        out.extend_from_slice(&chunk[copied..]);
     }
 
     /// The user started typing at the prompt: it is complete.
@@ -78,9 +96,10 @@ impl PromptGap {
     }
 
     fn prompt_starts_after(&mut self, byte: u8, columns: usize) -> bool {
-        self.tail.rotate_left(1);
-        self.tail[3] = byte;
-        if matches!(&self.tail, b"\x1b[2J" | b"\x1b[3J") {
+        const CLEAR_SCREEN: u32 = u32::from_be_bytes(*b"\x1b[2J");
+        const CLEAR_SCROLLBACK: u32 = u32::from_be_bytes(*b"\x1b[3J");
+        self.tail = (self.tail << 8) | u32::from(byte);
+        if self.tail == CLEAR_SCREEN || self.tail == CLEAR_SCROLLBACK {
             self.fresh = true;
         } else if byte == b'\n' {
             self.fresh = false;

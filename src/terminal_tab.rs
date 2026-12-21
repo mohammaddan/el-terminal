@@ -323,7 +323,7 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
     let (tx, rx) = std::sync::mpsc::channel::<BridgeEvent>();
     let sink = NEXT_SINK.replace(NEXT_SINK.get() + 1);
     EVENT_SINKS.with(|sinks| sinks.borrow_mut().insert(sink, (terminal.downgrade(), rx)));
-    match crate::pty_bridge::spawn(
+    let bridge = crate::pty_bridge::spawn(
         terminal,
         &shell,
         cwd.as_deref(),
@@ -335,7 +335,8 @@ pub fn spawn_shell(terminal: &Terminal, spawn: &SpawnOpts) {
                 glib::MainContext::default().invoke(move || deliver_events(sink));
             }
         },
-    ) {
+    );
+    match bridge {
         Ok(handle) => {
             BRIDGES.with(|map| {
                 map.borrow_mut()
