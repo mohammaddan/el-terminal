@@ -53,7 +53,30 @@ struct Tab {
     broadcast: Cell<bool>,
     /// When this tab last sent a desktop notification, to pace bells.
     last_notified: Cell<Option<Instant>>,
+    /// Set while one pane fills the tab.
+    maximized: RefCell<Option<Maximized>>,
 }
+
+/// One pane filling its tab: the other sides of the splits around it are
+/// hidden, and come back when it ends.
+struct Maximized {
+    pane: u32,
+    hidden: Vec<Widget>,
+    /// Divider positions from before, since a split with a hidden side has
+    /// none of its own (for saving the layout meanwhile).
+    ratios: Vec<(Paned, f64)>,
+}
+
+/// A closed tab, to open again where it was.
+struct ClosedTab {
+    index: usize,
+    layout: TabLayout,
+}
+
+/// Closed tabs kept for Reopen Closed Tab.
+const MAX_CLOSED_TABS: usize = 20;
+/// Movement before a press on a tab becomes a drag.
+const TAB_DRAG_THRESHOLD: f64 = 8.0;
 
 impl Tab {
     /// Show the terminal's title, unless the user named the tab.
@@ -120,6 +143,14 @@ struct AppState {
     ask_panel: RefCell<Option<Rc<AskPanel>>>,
     /// Shown in the title bar while the active tab broadcasts; click to stop.
     broadcast_btn: gtk4::Button,
+    /// Shown in the title bar while the active tab has a maximized pane.
+    maximized_btn: gtk4::Button,
+    /// Newest last.
+    closed_tabs: RefCell<Vec<ClosedTab>>,
+    /// The menu's Open Profile entry, filled from settings.
+    profiles_menu: gio::Menu,
+    /// The window already waited for full-screen programs' panes on closing.
+    left_alt_screens: Cell<bool>,
     search_bar: RefCell<Option<Rc<SearchBar>>>,
     palette: RefCell<Option<Rc<palette::Palette>>>,
     /// Current keyboard shortcuts, matched before VTE sees a key press.
@@ -190,6 +221,14 @@ pub fn build_ui(app: &Application) {
     broadcast_btn.set_focus_on_click(false);
     broadcast_btn.set_visible(false);
     broadcast_btn.set_action_name(Some("win.broadcast"));
+    let maximized_btn = gtk4::Button::with_label("Pane maximized");
+    maximized_btn.add_css_class("maximized-btn");
+    maximized_btn.set_tooltip_text(Some(
+        "The tab's other panes are hidden. Click to show them again.",
+    ));
+    maximized_btn.set_focus_on_click(false);
+    maximized_btn.set_visible(false);
+    maximized_btn.set_action_name(Some("win.maximize-pane"));
     let menu_btn = tab_bar::build_menu_button();
     let status_dot = tab_bar::build_status_dot();
     let (window_controls, minimize_btn, maximize_btn, close_win_btn) =
@@ -197,6 +236,7 @@ pub fn build_ui(app: &Application) {
 
     let chrome_actions = GtkBox::new(Orientation::Horizontal, 6);
     chrome_actions.set_valign(gtk4::Align::Center);
+    chrome_actions.append(&maximized_btn);
     chrome_actions.append(&broadcast_btn);
     chrome_actions.append(&new_tab_btn);
     chrome_actions.append(&ask_btn);
@@ -275,6 +315,10 @@ pub fn build_ui(app: &Application) {
         style_provider,
         ask_panel: RefCell::new(Some(ask_panel.clone())),
         broadcast_btn: broadcast_btn.clone(),
+        maximized_btn,
+        closed_tabs: RefCell::new(Vec::new()),
+        profiles_menu: gio::Menu::new(),
+        left_alt_screens: Cell::new(false),
         search_bar: RefCell::new(None),
         palette: RefCell::new(None),
         bindings: RefCell::new(shortcuts::Bindings::default()),
@@ -329,6 +373,8 @@ pub fn build_ui(app: &Application) {
     install_window_controls(&state.window, &minimize_btn, &maximize_btn, &close_win_btn);
     install_actions(&state);
     install_shortcuts(&state);
+    install_tab_drag(&state);
+    show_profiles(&state);
     listen_for_notification_clicks(&state);
 
     {
@@ -371,6 +417,10 @@ pub fn build_ui(app: &Application) {
         let weak = Rc::downgrade(&state);
         state.window.connect_close_request(move |_| {
             if let Some(state) = weak.upgrade() {
+                if leave_alt_screens(&state) {
+                    // Closes again once the terminals have caught up.
+                    return glib::Propagation::Stop;
+                }
                 save_session(&state, true);
             }
             glib::Propagation::Proceed
@@ -400,7 +450,7 @@ pub fn build_ui(app: &Application) {
         // before anything the shell prints.
         if let Some(pane) = state.tabs.borrow().first().and_then(|tab| tab.panes.first()) {
             if !first_pane_restored {
-                pane.terminal.feed(welcome::text().as_bytes());
+                pane.terminal.feed(welcome::text(&state.settings.borrow().shortcuts).as_bytes());
             }
         }
     }
@@ -450,9 +500,14 @@ fn raise_attention(
             return;
         };
         let active_tab = index == state.active.get();
-        if window_active && active_tab {
+        // Another pane of the tab may be maximized over this one.
+        let covered = tab.maximized.borrow().is_some() && hidden_in(terminal, &tab.root);
+        if window_active && active_tab && !covered {
             // It happened on screen.
             return;
+        }
+        if covered && active_tab {
+            state.maximized_btn.add_css_class("attention");
         }
         if !active_tab {
             tab.pill.add_css_class("attention");
@@ -566,22 +621,7 @@ fn save_session(state: &AppState, closing: bool) {
         .tabs
         .borrow()
         .iter()
-        .map(|tab| {
-            let mut terminals = Vec::new();
-            let root = layout_from_widget(&tab.root, &mut terminals, &mut outputs);
-            let focused = tab.focused.get();
-            let focused_pane = tab
-                .panes
-                .iter()
-                .find(|p| p.id == focused)
-                .and_then(|p| terminals.iter().position(|t| *t == p.terminal))
-                .unwrap_or(0);
-            TabLayout {
-                focused_pane,
-                root,
-                title: tab.custom_title.borrow().clone(),
-            }
-        })
+        .map(|tab| tab_layout(tab, &mut outputs))
         .collect();
     if tabs.is_empty() {
         return;
@@ -612,10 +652,78 @@ fn save_session(state: &AppState, closing: bool) {
     }
 }
 
-/// Describe a tab's widget tree. `terminals` collects panes in layout order;
+/// Describe a tab. `outputs`, when given, collects what its panes show.
+fn tab_layout(tab: &Tab, outputs: &mut Option<Vec<(String, String)>>) -> TabLayout {
+    let mut terminals = Vec::new();
+    let maximized = tab.maximized.borrow();
+    let ratios = maximized.as_ref().map_or(&[][..], |m| &m.ratios);
+    let root = layout_from_widget(&tab.root, ratios, &mut terminals, outputs);
+    let focused = tab.focused.get();
+    let focused_pane = tab
+        .panes
+        .iter()
+        .find(|p| p.id == focused)
+        .and_then(|p| terminals.iter().position(|t| *t == p.terminal))
+        .unwrap_or(0);
+    TabLayout {
+        focused_pane,
+        root,
+        title: tab.custom_title.borrow().clone(),
+    }
+}
+
+/// Before saving what the panes show: a pane with vim or less open shows that
+/// program's screen, not its own output. Put the normal screens back and close
+/// again shortly, since terminals handle this in the background. False when
+/// there is nothing to wait for.
+fn leave_alt_screens(state: &Rc<AppState>) -> bool {
+    let keeps_output = {
+        let settings = state.settings.borrow();
+        settings.restore_session && settings.restore_output
+    };
+    if !keeps_output || state.left_alt_screens.replace(true) {
+        return false;
+    }
+    let mut waiting = false;
+    for pane in state.tabs.borrow().iter().flat_map(|tab| &tab.panes) {
+        if terminal_tab::on_alt_screen(&pane.terminal) {
+            terminal_tab::leave_alt_screen(&pane.terminal);
+            waiting = true;
+        }
+    }
+    if waiting {
+        let window = state.window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(80), move || window.close());
+    }
+    waiting
+}
+
+fn paned_size(paned: &Paned) -> i32 {
+    match paned.orientation() {
+        Orientation::Vertical => paned.height(),
+        _ => paned.width(),
+    }
+}
+
+/// A split's divider position as a fraction of its size.
+fn paned_ratio(paned: &Paned) -> f64 {
+    if let Some(ratio) = pending_ratio(paned) {
+        return ratio;
+    }
+    let size = paned_size(paned);
+    if size > 0 {
+        f64::from(paned.position()) / f64::from(size)
+    } else {
+        0.5
+    }
+}
+
+/// Describe a tab's widget tree. `ratios` overrides divider positions while a
+/// pane is maximized. `terminals` collects panes in layout order;
 /// `outputs`, when given, collects each pane's text under a file name.
 fn layout_from_widget(
     widget: &Widget,
+    ratios: &[(Paned, f64)],
     terminals: &mut Vec<Terminal>,
     outputs: &mut Option<Vec<(String, String)>>,
 ) -> Node {
@@ -635,30 +743,29 @@ fn layout_from_widget(
     // A pane is an overlay holding the terminal and its scrollbar.
     if let Some(pane) = widget.downcast_ref::<gtk4::Overlay>() {
         if let Some(child) = pane.child() {
-            return layout_from_widget(&child, terminals, outputs);
+            return layout_from_widget(&child, ratios, terminals, outputs);
         }
     }
     if let Some(paned) = widget.downcast_ref::<Paned>() {
         let (start, end) = (paned.start_child(), paned.end_child());
         return match (start, end) {
             (Some(start), Some(end)) => {
-                let (direction, size) = match paned.orientation() {
-                    Orientation::Vertical => (SplitDirection::Vertical, paned.height()),
-                    _ => (SplitDirection::Horizontal, paned.width()),
+                let direction = match paned.orientation() {
+                    Orientation::Vertical => SplitDirection::Vertical,
+                    _ => SplitDirection::Horizontal,
                 };
-                let ratio = if size > 0 {
-                    f64::from(paned.position()) / f64::from(size)
-                } else {
-                    0.5
-                };
+                let ratio = ratios
+                    .iter()
+                    .find(|(p, _)| p == paned)
+                    .map_or_else(|| paned_ratio(paned), |(_, ratio)| *ratio);
                 Node::Split {
                     direction,
                     ratio,
-                    start: Box::new(layout_from_widget(&start, terminals, outputs)),
-                    end: Box::new(layout_from_widget(&end, terminals, outputs)),
+                    start: Box::new(layout_from_widget(&start, ratios, terminals, outputs)),
+                    end: Box::new(layout_from_widget(&end, ratios, terminals, outputs)),
                 }
             }
-            (Some(only), None) | (None, Some(only)) => layout_from_widget(&only, terminals, outputs),
+            (Some(only), None) | (None, Some(only)) => layout_from_widget(&only, ratios, terminals, outputs),
             (None, None) => Node::Pane { cwd: None, output: None },
         };
     }
@@ -904,6 +1011,9 @@ fn install_window_controls(
 fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     let menu = gio::Menu::new();
     menu.append(Some("New Tab"), Some("win.new-tab"));
+    // Empty (and not shown) until there are profiles.
+    menu.append_section(None, &state.profiles_menu);
+    menu.append(Some("Reopen Closed Tab"), Some("win.reopen-tab"));
     menu.append(Some("Previous Tab"), Some("win.prev-tab"));
     menu.append(Some("Next Tab"), Some("win.next-tab"));
     menu.append(Some("Close Tab"), Some("win.close-tab"));
@@ -911,6 +1021,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Broadcast Input to Panes"), Some("win.broadcast"));
     menu.append(Some("Split Right"), Some("win.split-right"));
     menu.append(Some("Split Down"), Some("win.split-down"));
+    menu.append(Some("Maximize Pane (on/off)"), Some("win.maximize-pane"));
     menu.append(Some("Find…"), Some("win.find"));
     menu.append(Some("Ask…"), Some("win.ask"));
     menu.append(Some("Explain Last Command"), Some("win.explain"));
@@ -922,6 +1033,29 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     popover.set_parent(menu_btn);
     popover.set_has_arrow(false);
     popover.add_css_class("menu");
+
+    // GTK leaves the focus on the title bar's buttons when the menu closes.
+    // Give it back to the terminal, unless the chosen action took it.
+    popover.connect_closed(clone!(
+        #[strong]
+        state,
+        #[weak]
+        menu_btn,
+        move |_| {
+            let state = state.clone();
+            glib::idle_add_local_once(move || {
+                let focus = GtkWindowExt::focus(&state.window);
+                let in_title_bar = focus.is_none_or(|widget| {
+                    menu_btn.parent().is_some_and(|bar| widget.is_ancestor(&bar))
+                });
+                if in_title_bar {
+                    if let Some(terminal) = active_terminal(&state) {
+                        terminal.grab_focus();
+                    }
+                }
+            });
+        }
+    ));
 
     menu_btn.connect_clicked(clone!(
         #[strong]
@@ -974,6 +1108,35 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         }
     ));
     state.window.add_action(&rename_action);
+
+    let simple: [(&str, fn(&Rc<AppState>)); 4] = [
+        ("reopen-tab", reopen_tab),
+        ("move-tab-left", |state| move_active_tab(state, -1)),
+        ("move-tab-right", |state| move_active_tab(state, 1)),
+        ("maximize-pane", toggle_maximized),
+    ];
+    for (name, run) in simple {
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(clone!(
+            #[strong]
+            state,
+            move |_, _| run(&state)
+        ));
+        state.window.add_action(&action);
+    }
+
+    let open_profile_action =
+        gio::SimpleAction::new("open-profile", Some(glib::VariantTy::UINT32));
+    open_profile_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, index| {
+            if let Some(index) = index.and_then(|v| v.get::<u32>()) {
+                open_profile(&state, index as usize);
+            }
+        }
+    ));
+    state.window.add_action(&open_profile_action);
 
     let broadcast_action = gio::SimpleAction::new("broadcast", None);
     broadcast_action.connect_activate(clone!(
@@ -1335,6 +1498,7 @@ fn apply_theme_style(state: &AppState) {
 fn apply_settings_to_all(state: &AppState) {
     apply_theme_style(state);
     apply_shortcuts(state);
+    show_profiles(state);
     let settings = state.settings.borrow().clone();
     terminal_tab::set_clipboard_policy(settings.clipboard_write);
     prompt_marks::set_separators(settings.prompt_separators);
@@ -1372,6 +1536,325 @@ fn update_tabs_visibility(state: &AppState) {
 
 fn add_tab(state: &Rc<AppState>) {
     add_tab_with(state, None);
+}
+
+/// List the launch profiles in the command palette and the menu.
+fn show_profiles(state: &AppState) {
+    let names: Vec<String> = {
+        let settings = state.settings.borrow();
+        settings.profiles.iter().map(|p| p.name.clone()).collect()
+    };
+    if let Some(palette) = state.palette.borrow().as_ref() {
+        palette.set_profiles(&names);
+    }
+    state.profiles_menu.remove_all();
+    if names.is_empty() {
+        return;
+    }
+    let list = gio::Menu::new();
+    for (index, name) in names.iter().enumerate() {
+        // An underscore would mark the next letter as a mnemonic.
+        let item = gio::MenuItem::new(Some(&name.replace('_', "__")), None);
+        item.set_action_and_target_value(Some("win.open-profile"), Some(&(index as u32).to_variant()));
+        list.append_item(&item);
+    }
+    state.profiles_menu.append_submenu(Some("Open Profile"), &list);
+}
+
+/// Open a launch profile: a tab with its name, in its folder, with its
+/// command typed at the prompt.
+fn open_profile(state: &Rc<AppState>, index: usize) {
+    let Some(profile) = state.settings.borrow().profiles.get(index).cloned() else {
+        return;
+    };
+    let directory = profile.directory();
+    let missing = directory.as_ref().filter(|dir| !dir.is_dir());
+    let layout = TabLayout {
+        focused_pane: 0,
+        root: Node::Pane {
+            cwd: directory
+                .as_ref()
+                .filter(|dir| dir.is_dir())
+                .and_then(|dir| dir.to_str())
+                .map(str::to_string),
+            output: None,
+        },
+        title: Some(profile.name.clone()),
+    };
+    add_tab_with(state, Some(&layout));
+    let Some(terminal) = active_terminal(state) else {
+        return;
+    };
+    match missing {
+        // Its command was meant for that folder: don't run it elsewhere.
+        Some(dir) => {
+            let dir: String = dir.display().to_string().chars().filter(|c| !c.is_control()).collect();
+            let note = if profile.command.is_empty() {
+                ""
+            } else {
+                " Its command was not run."
+            };
+            terminal.feed(format!("\x1b[33mFolder not found: {dir}.{note}\x1b[0m\r\n").as_bytes());
+        }
+        None => terminal_tab::run_at_prompt(&terminal, &profile.command),
+    }
+}
+
+/// Open the tab closed last, with its splits, folders and name.
+fn reopen_tab(state: &Rc<AppState>) {
+    let Some(mut closed) = state.closed_tabs.borrow_mut().pop() else {
+        if let Some(terminal) = active_terminal(state) {
+            terminal.error_bell();
+        }
+        return;
+    };
+    // Folders may have been deleted since.
+    closed.layout.root.sanitize();
+    add_tab_with(state, Some(&closed.layout));
+    let last = state.tabs.borrow().len() - 1;
+    move_tab(state, last, closed.index.min(last));
+}
+
+fn remember_closed(state: &AppState, index: usize, layout: TabLayout) {
+    let mut closed = state.closed_tabs.borrow_mut();
+    closed.push(ClosedTab { index, layout });
+    if closed.len() > MAX_CLOSED_TABS {
+        closed.remove(0);
+    }
+}
+
+/// Move a tab to another place in the strip, keeping the same tab active.
+fn move_tab(state: &AppState, from: usize, to: usize) {
+    let mut tabs = state.tabs.borrow_mut();
+    if from == to || from >= tabs.len() || to >= tabs.len() {
+        return;
+    }
+    let tab = tabs.remove(from);
+    tabs.insert(to, tab);
+    let active = state.active.get();
+    state.active.set(index_after_move(active, from, to));
+    let before = to.checked_sub(1).map(|i| tabs[i].pill.clone());
+    state.tab_strip.reorder_child_after(&tabs[to].pill, before.as_ref());
+}
+
+/// Where the item at `index` ends up when `from` is moved to `to`.
+fn index_after_move(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+fn move_active_tab(state: &Rc<AppState>, delta: isize) {
+    let from = state.active.get();
+    // Stops at the ends.
+    if let Some(to) = from.checked_add_signed(delta) {
+        move_tab(state, from, to);
+    }
+}
+
+/// Drag a tab along the strip to reorder it. The gesture is on the strip,
+/// which stays put, not on the tab that moves.
+fn install_tab_drag(state: &Rc<AppState>) {
+    let dragged: Rc<RefCell<Option<GtkBox>>> = Rc::default();
+    let drag = gtk4::GestureDrag::new();
+    drag.set_button(1);
+    drag.connect_drag_begin(clone!(
+        #[strong]
+        state,
+        #[strong]
+        dragged,
+        move |_, x, y| {
+            let strip = state.tab_strip.upcast_ref::<Widget>();
+            let picked = strip.pick(x, y, gtk4::PickFlags::DEFAULT);
+            let on_button = picked.as_ref().is_some_and(|w| {
+                w.is::<gtk4::Button>() || w.ancestor(gtk4::Button::static_type()).is_some()
+            });
+            *dragged.borrow_mut() = state
+                .tabs
+                .borrow()
+                .iter()
+                .map(|tab| tab.pill.clone())
+                .find(|pill| {
+                    !on_button
+                        && picked
+                            .as_ref()
+                            .is_some_and(|w| w == pill.upcast_ref::<Widget>() || w.is_ancestor(pill))
+                });
+        }
+    ));
+    drag.connect_drag_update(clone!(
+        #[strong]
+        state,
+        #[strong]
+        dragged,
+        move |drag, dx, _| {
+            let dragged = dragged.borrow();
+            let (Some(pill), Some((start, _))) = (dragged.as_ref(), drag.start_point()) else {
+                return;
+            };
+            if !pill.has_css_class("dragging") {
+                if dx.abs() < TAB_DRAG_THRESHOLD {
+                    return;
+                }
+                pill.add_css_class("dragging");
+            }
+            let (from, middles) = {
+                let tabs = state.tabs.borrow();
+                let Some(from) = tabs.iter().position(|t| t.pill == *pill) else {
+                    return;
+                };
+                let middles: Vec<f64> = tabs
+                    .iter()
+                    .filter_map(|t| t.pill.compute_bounds(&state.tab_strip))
+                    .map(|b| f64::from(b.x() + b.width() / 2.0))
+                    .collect();
+                if middles.len() != tabs.len() {
+                    return;
+                }
+                (from, middles)
+            };
+            move_tab(&state, from, drop_index(&middles, from, start + dx));
+        }
+    ));
+    let finish = move || {
+        if let Some(pill) = dragged.borrow_mut().take() {
+            pill.remove_css_class("dragging");
+        }
+    };
+    drag.connect_drag_end(clone!(
+        #[strong]
+        finish,
+        move |_, _, _| finish()
+    ));
+    drag.connect_cancel(move |_, _| finish());
+    state.tab_strip.add_controller(drag);
+}
+
+/// Where a tab dragged from `from` goes with the pointer at `x`: past every
+/// neighbor whose middle (in `middles`) the pointer has crossed.
+fn drop_index(middles: &[f64], from: usize, x: f64) -> usize {
+    let mut to = from;
+    while to + 1 < middles.len() && x > middles[to + 1] {
+        to += 1;
+    }
+    while to > 0 && x < middles[to - 1] {
+        to -= 1;
+    }
+    to
+}
+
+/// Let the focused pane fill its tab, or put the splits back.
+fn toggle_maximized(state: &Rc<AppState>) {
+    let tabs = state.tabs.borrow();
+    let Some(tab) = tabs.get(state.active.get()) else {
+        return;
+    };
+    if !unmaximize(tab) {
+        maximize(tab, tab.focused.get());
+    }
+    show_maximized(state, Some(tab));
+    let terminal = tab
+        .panes
+        .iter()
+        .find(|p| p.id == tab.focused.get())
+        .map(|p| p.terminal.clone());
+    drop(tabs);
+    if let Some(terminal) = terminal {
+        terminal.grab_focus();
+    }
+}
+
+/// Whether something between `terminal` and `root` is hidden.
+fn hidden_in(terminal: &Terminal, root: &Widget) -> bool {
+    let mut widget = terminal.clone().upcast::<Widget>();
+    while widget != *root {
+        if !widget.get_visible() {
+            return true;
+        }
+        let Some(parent) = widget.parent() else {
+            return false;
+        };
+        widget = parent;
+    }
+    false
+}
+
+/// Show or hide the title bar's Pane maximized button for the active tab.
+fn show_maximized(state: &AppState, tab: Option<&Tab>) {
+    let on = tab.is_some_and(|tab| tab.maximized.borrow().is_some());
+    state.maximized_btn.set_visible(on);
+    state.maximized_btn.remove_css_class("attention");
+}
+
+/// Hide everything in the tab but one pane. Nothing to do without splits.
+fn maximize(tab: &Tab, pane_id: u32) {
+    let Some(pane) = tab.panes.iter().find(|p| p.id == pane_id) else {
+        return;
+    };
+    let mut ratios = Vec::new();
+    collect_ratios(&tab.root, &mut ratios);
+    if ratios.is_empty() {
+        return;
+    }
+    let mut hidden = Vec::new();
+    let mut node = terminal_tab::pane_node(&pane.terminal);
+    while let Some(paned) = node.parent().and_downcast::<Paned>() {
+        let other = if paned.start_child().as_ref() == Some(&node) {
+            paned.end_child()
+        } else {
+            paned.start_child()
+        };
+        if let Some(other) = other {
+            other.set_visible(false);
+            hidden.push(other);
+        }
+        node = paned.upcast();
+    }
+    *tab.maximized.borrow_mut() = Some(Maximized {
+        pane: pane_id,
+        hidden,
+        ratios,
+    });
+}
+
+/// Show a tab's hidden panes again. False when none was maximized.
+fn unmaximize(tab: &Tab) -> bool {
+    let Some(maximized) = tab.maximized.borrow_mut().take() else {
+        return false;
+    };
+    for widget in maximized.hidden {
+        widget.set_visible(true);
+    }
+    true
+}
+
+/// Every split under `widget` with its divider position.
+fn collect_ratios(widget: &Widget, ratios: &mut Vec<(Paned, f64)>) {
+    if let Some(paned) = widget.downcast_ref::<Paned>() {
+        ratios.push((paned.clone(), paned_ratio(paned)));
+        for child in [paned.start_child(), paned.end_child()].into_iter().flatten() {
+            collect_ratios(&child, ratios);
+        }
+    }
+}
+
+/// Put the splits back in `tab_name` before they change. The pane that was
+/// maximized, if any.
+fn unmaximize_by_name(state: &AppState, tab_name: &str) -> Option<u32> {
+    let tabs = state.tabs.borrow();
+    let (index, tab) = tabs.iter().enumerate().find(|(_, t)| t.name == tab_name)?;
+    let pane = tab.maximized.borrow().as_ref().map(|m| m.pane)?;
+    unmaximize(tab);
+    if index == state.active.get() {
+        show_maximized(state, None);
+    }
+    Some(pane)
 }
 
 /// Open a tab: a single new shell, or the splits and folders of `layout`.
@@ -1460,6 +1943,7 @@ fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
         custom_title: RefCell::new(None),
         broadcast: Cell::new(false),
         last_notified: Cell::new(None),
+        maximized: RefCell::new(None),
     });
     if let Some(title) = layout.and_then(|l| l.title.as_deref()) {
         if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == name) {
@@ -1517,7 +2001,7 @@ fn build_layout(state: &Rc<AppState>, tab_name: &str, node: &Node, panes: &mut V
             let end = build_layout(state, tab_name, end, panes);
             paned.set_start_child(Some(&start));
             paned.set_end_child(Some(&end));
-            set_paned_ratio(&paned, orientation, *ratio);
+            set_paned_ratio(&paned, *ratio);
             paned.upcast()
         }
     }
@@ -1873,6 +2357,7 @@ fn select_tab_by_name(state: &AppState, name: &str) {
     state
         .broadcast_btn
         .set_visible(tabs.get(index).is_some_and(|t| t.broadcast.get()));
+    show_maximized(state, tabs.get(index));
     if let Some(tab) = tabs.get(index) {
         tab.pill.remove_css_class("attention");
     }
@@ -1901,7 +2386,22 @@ fn cycle_tab(state: &AppState, delta: isize) {
     select_tab_by_name(state, &name);
 }
 
-fn focus_pane_in_direction(state: &AppState, dir: PaneDir) {
+fn focus_pane_in_direction(state: &Rc<AppState>, dir: PaneDir) {
+    let maximized = state
+        .tabs
+        .borrow()
+        .get(state.active.get())
+        .filter(|tab| tab.maximized.borrow().is_some())
+        .map(|tab| tab.name.clone());
+    if let Some(name) = maximized {
+        // Show the other panes, then move once they have their places.
+        unmaximize_by_name(state, &name);
+        let state = state.clone();
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            focus_pane_in_direction(&state, dir)
+        });
+        return;
+    }
     let tabs = state.tabs.borrow();
     let Some(tab) = tabs.get(state.active.get()) else {
         return;
@@ -1968,6 +2468,7 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
         };
         (tab.name.clone(), pane.id, pane.terminal.clone())
     };
+    unmaximize_by_name(state, &tab_name);
 
     let new_pane_id = next_id(state);
     let (new_terminal, new_node) = terminal_tab::create_terminal(&state.settings.borrow());
@@ -2013,7 +2514,7 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
         return;
     }
 
-    balance_paned(&paned, orientation);
+    set_paned_ratio(&paned, 0.5);
 
     wire_pane(state, &tab_name, new_pane_id, &new_terminal);
 
@@ -2035,31 +2536,62 @@ fn split_active(state: &Rc<AppState>, orientation: Orientation) {
     new_terminal.grab_focus();
 }
 
-fn balance_paned(paned: &Paned, orientation: Orientation) {
-    set_paned_ratio(paned, orientation, 0.5);
+thread_local! {
+    /// Divider positions waiting for their split to get a size.
+    static PENDING_RATIOS: RefCell<Vec<(glib::WeakRef<Paned>, f64)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Put the divider at `ratio` of the split's size once it has one.
-fn set_paned_ratio(paned: &Paned, orientation: Orientation, ratio: f64) {
-    // Nested splits are often already mapped by the time we run, so connect_map
-    // can miss. Retry briefly until the paned has a real size.
-    let paned = paned.clone();
-    let attempts = Rc::new(Cell::new(0u32));
-    glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-        let size = match orientation {
-            Orientation::Horizontal => paned.width(),
-            Orientation::Vertical => paned.height(),
-            _ => return glib::ControlFlow::Break,
+fn pending_ratio(paned: &Paned) -> Option<f64> {
+    PENDING_RATIOS.with_borrow(|pending| {
+        pending
+            .iter()
+            .find(|(p, _)| p.upgrade().as_ref() == Some(paned))
+            .map(|(_, ratio)| *ratio)
+    })
+}
+
+/// Forget the split's waiting position, and those of splits that are gone.
+fn clear_pending_ratio(paned: &Paned) {
+    PENDING_RATIOS.with_borrow_mut(|pending| {
+        pending.retain(|(p, _)| p.upgrade().is_some_and(|p| p != *paned));
+    });
+}
+
+/// Put the divider at `ratio` of the split's size once it has one: soon, or
+/// for a restored background tab, when it is first shown.
+fn set_paned_ratio(paned: &Paned, ratio: f64) {
+    clear_pending_ratio(paned);
+    PENDING_RATIOS.with_borrow_mut(|pending| pending.push((paned.downgrade(), ratio)));
+    paned.connect_map(apply_pending_ratio);
+    // Nested splits are often already mapped by the time we run, so
+    // connect_map alone can miss.
+    apply_pending_ratio(paned);
+}
+
+fn apply_pending_ratio(paned: &Paned) {
+    if pending_ratio(paned).is_none() {
+        return;
+    }
+    let weak = paned.downgrade();
+    let attempts = Cell::new(0u32);
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let Some(paned) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
         };
+        let Some(ratio) = pending_ratio(&paned) else {
+            return glib::ControlFlow::Break;
+        };
+        let size = paned_size(&paned);
         if size > 0 {
             paned.set_position((f64::from(size) * ratio).round() as i32);
+            clear_pending_ratio(&paned);
             return glib::ControlFlow::Break;
         }
-        let n = attempts.get();
-        if n >= 60 {
+        attempts.set(attempts.get() + 1);
+        if attempts.get() >= 60 {
+            // Not on screen; mapping it tries again.
             return glib::ControlFlow::Break;
         }
-        attempts.set(n + 1);
         glib::ControlFlow::Continue
     });
 }
@@ -2088,6 +2620,12 @@ fn close_pane_by_id(state: &Rc<AppState>, tab_name: &str, pane_id: u32) {
         close_tab_by_name(state, tab_name);
         return;
     }
+
+    // Closing a hidden pane (its shell ended) leaves the other one maximized.
+    let stays_maximized = unmaximize_by_name(state, tab_name).filter(|id| *id != pane_id);
+    // A pane in a background tab must not bring that tab to the front.
+    let active_name = state.tabs.borrow().get(state.active.get()).map(|t| t.name.clone());
+    let is_active = active_name.as_deref() == Some(tab_name);
 
     let terminal = {
         let tabs = state.tabs.borrow();
@@ -2132,7 +2670,9 @@ fn close_pane_by_id(state: &Rc<AppState>, tab_name: &str, pane_id: u32) {
     if grandparent == state.stack {
         state.stack.remove(&parent_paned);
         state.stack.add_named(&sibling, Some(tab_name));
-        state.stack.set_visible_child_name(tab_name);
+        if is_active {
+            state.stack.set_visible_child_name(tab_name);
+        }
         if let Some(tab) = state
             .tabs
             .borrow_mut()
@@ -2177,8 +2717,16 @@ fn close_pane_by_id(state: &Rc<AppState>, tab_name: &str, pane_id: u32) {
         let title = terminal_tab::title_from_terminal(&term);
         if let Some(tab) = state.tabs.borrow().iter().find(|t| t.name == tab_name) {
             tab.show_title(&title);
+            if let Some(id) = stays_maximized {
+                maximize(tab, id);
+                if is_active {
+                    show_maximized(state, Some(tab));
+                }
+            }
         }
-        term.grab_focus();
+        if is_active {
+            term.grab_focus();
+        }
     }
 }
 
@@ -2190,6 +2738,10 @@ fn close_tab_by_name(state: &Rc<AppState>, name: &str) {
     let Some(index) = index else {
         return;
     };
+    let layout = state.tabs.borrow().get(index).map(|tab| tab_layout(tab, &mut None));
+    if let Some(layout) = layout {
+        remember_closed(state, index, layout);
+    }
 
     {
         let tabs = state.tabs.borrow();
@@ -2207,6 +2759,20 @@ fn close_tab_by_name(state: &Rc<AppState>, name: &str) {
         notify::close(id);
     }
     state.stack.remove(&tab.root);
+
+    // The active tab stays active when another one closes.
+    let active = state.active.get();
+    if active > index {
+        state.active.set(active - 1);
+    }
+    if active != index {
+        update_tabs_visibility(state);
+        let name = state.tabs.borrow().get(state.active.get()).map(|t| t.name.clone());
+        if let Some(name) = name {
+            select_tab_by_name(state, &name);
+        }
+        return;
+    }
 
     let new_index = if index >= state.tabs.borrow().len() {
         state.tabs.borrow().len().saturating_sub(1)
@@ -2256,6 +2822,8 @@ fn reset_last_tab(state: &Rc<AppState>) {
         return;
     }
 
+    unmaximize_by_name(state, &name);
+
     // Collapse to the focused terminal as the sole root.
     let keep_node = terminal_tab::pane_node(&keep_terminal);
     if let Some(parent) = keep_node.parent() {
@@ -2303,6 +2871,27 @@ mod tests {
         assert!(!is_user_input("\x1b]11;rgb:0d0e/0f1a/122c\x07", false));
         assert!(!is_user_input("\x1b[I", true));
         assert!(!is_user_input("\x1b[O", false));
+    }
+
+    #[test]
+    fn dragged_tabs_pass_neighbors_at_their_middle() {
+        let middles = [50.0, 150.0, 250.0, 350.0];
+        assert_eq!(drop_index(&middles, 1, 150.0), 1);
+        assert_eq!(drop_index(&middles, 1, 249.0), 1);
+        assert_eq!(drop_index(&middles, 1, 251.0), 2);
+        assert_eq!(drop_index(&middles, 1, 900.0), 3);
+        assert_eq!(drop_index(&middles, 1, 51.0), 1);
+        assert_eq!(drop_index(&middles, 1, 49.0), 0);
+        assert_eq!(drop_index(&middles, 3, -5.0), 0);
+        assert_eq!(drop_index(&[50.0], 0, 500.0), 0);
+    }
+
+    #[test]
+    fn the_active_tab_is_followed_when_tabs_move() {
+        // [a b c d], move 0 to 2 → [b c a d]
+        assert_eq!([0, 1, 2, 3].map(|i| index_after_move(i, 0, 2)), [2, 0, 1, 3]);
+        // move 3 to 1 → [a d b c]
+        assert_eq!([0, 1, 2, 3].map(|i| index_after_move(i, 3, 1)), [0, 2, 3, 1]);
     }
 
     #[test]

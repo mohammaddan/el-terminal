@@ -13,12 +13,24 @@ use std::collections::BTreeMap;
 pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("new-tab", "New tab", &["<Control><Shift>t"]),
     ("close-tab", "Close tab", &[]),
+    ("reopen-tab", "Reopen closed tab", &["<Control><Shift>z"]),
     ("rename-tab", "Rename tab", &[]),
     ("prev-tab", "Previous tab", &["<Control>Page_Up", "<Control>KP_Page_Up"]),
     ("next-tab", "Next tab", &["<Control>Page_Down", "<Control>KP_Page_Down"]),
+    (
+        "move-tab-left",
+        "Move tab left",
+        &["<Control><Shift>Page_Up", "<Control><Shift>KP_Page_Up"],
+    ),
+    (
+        "move-tab-right",
+        "Move tab right",
+        &["<Control><Shift>Page_Down", "<Control><Shift>KP_Page_Down"],
+    ),
     ("split-right", "Split right", &["<Control><Shift>r"]),
     ("split-down", "Split down", &["<Control><Shift>d"]),
     ("close-pane", "Close pane", &["<Control><Shift>w"]),
+    ("maximize-pane", "Maximize pane", &["<Control><Shift>m"]),
     ("focus-pane-left", "Focus pane left", &["<Alt>Left", "<Alt>KP_Left"]),
     ("focus-pane-right", "Focus pane right", &["<Alt>Right", "<Alt>KP_Right"]),
     ("focus-pane-up", "Focus pane up", &["<Alt>Up", "<Alt>KP_Up"]),
@@ -94,11 +106,20 @@ pub fn significant(mods: ModifierType) -> ModifierType {
 }
 
 /// Accelerators for `action`: the user's override if there is one (an empty
-/// list turns the shortcut off), otherwise the defaults.
+/// list turns the shortcut off), otherwise the defaults. A default the user
+/// gave to another action is left out, so new actions never take a key that
+/// was already chosen.
 pub fn accels_for(action: &str, overrides: &BTreeMap<String, Vec<String>>) -> Vec<String> {
     if let Some(custom) = overrides.get(action) {
         return custom.clone();
     }
+    let mut accels = defaults_for(action);
+    accels.retain(|accel| !overrides.values().flatten().any(|taken| same(taken, accel)));
+    accels
+}
+
+/// The shortcuts `action` has before any changes.
+pub fn defaults_for(action: &str) -> Vec<String> {
     ACTIONS
         .iter()
         .find(|(name, _, _)| *name == action)
@@ -341,6 +362,16 @@ mod tests {
         assert_eq!(accels_for("new-tab", &custom), vec!["<Control><Alt>n"]);
         assert!(accels_for("quit", &custom).is_empty());
         assert_eq!(accels_for("find", &custom), vec!["<Control><Shift>f"]);
+    }
+
+    #[test]
+    fn a_default_gives_way_to_a_key_the_user_chose() {
+        let custom = overrides(&[("new-tab", &["<Control><Shift>m"])]);
+        assert!(accels_for("maximize-pane", &custom).is_empty());
+        assert_eq!(defaults_for("maximize-pane"), vec!["<Control><Shift>m"]);
+        let bindings = Bindings::new(None, &custom);
+        let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        assert_eq!(bindings.matching(Key::M, 0, ctrl_shift), Some("new-tab"));
     }
 
     #[test]

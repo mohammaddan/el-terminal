@@ -15,17 +15,21 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 
 **Terminal**
 - Multi-tab sessions (each pane has its own PTY / `$SHELL`)
+- Reorder tabs by dragging them, or with `Ctrl+Shift+PageUp` / `PageDown`
+- Reopen Closed Tab (`Ctrl+Shift+Z`): brings back the last closed tab, up to 20 of them, with its place, name, splits and folders. Its shells start fresh
 - Split panes within a tab (resizable; nestable)
+- Maximize a pane (`Ctrl+Shift+M`): the focused pane fills the tab while the others keep running; press it again, or click **Pane maximized** in the title bar, to bring them back. Splitting or moving to another pane also ends it. The button turns amber when a long command finishes, or the bell rings, in a hidden pane
+- Launch profiles (**Settings → Profiles**): a name, a folder and a command, such as an SSH login. Open one from the command palette or the menu; it gets its own named tab, and the command is typed at the prompt, so it is in the shell's history and a prompt is left when it ends
 - Broadcast input (`Ctrl+Shift+B`): what you type or paste in one pane goes to every pane in the tab, e.g. to run the same commands on several servers. The panes get an amber frame, and a **Broadcasting** button in the title bar turns it off
 - Quick select (`Ctrl+Shift+Space`): letter labels over the URLs, file paths, git hashes and IP addresses on screen; type one to copy it, or type it in capitals to paste it at the prompt
 - Command palette (`Ctrl+Shift+P`): search every action by name and see its shortcut
 - Idle panes don't wake the CPU: nothing polls while the shell sits at a prompt
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
-- Right-click context menu: Copy, Paste, Select All, Find, Copy Command Output, Explain with Ask (both for the command you right-clicked), New Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Close Pane, Focus Left/Right/Up/Down
+- Right-click context menu: Copy, Paste, Select All, Find, Copy Command Output, Explain with Ask (both for the command you right-clicked), New Tab, Reopen Closed Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Maximize Pane, Close Pane, Focus Left/Right/Up/Down
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
 - A thin line above each prompt separates one command and its output from the next (**Settings → Terminal**). In zsh it gets a blank row to itself, and goes above the first line of a two-line prompt; in other shells it does too if your prompt starts with a blank line
-- The first tab of the first window opens with a short list of shortcuts (**Settings → Terminal → Startup** turns it off)
+- The first tab of the first window opens with a short list of your current shortcuts (**Settings → Terminal → Startup** turns it off)
 - Jump between earlier commands in the scrollback with `Ctrl+Shift+↑` / `↓`. Each line you press Enter on at the shell prompt is remembered, so this works in any shell without setup; lines typed inside programs like vim or ssh aren't marked
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
@@ -36,8 +40,8 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - OpenAI-compatible LLM: endpoint, API key, model
 - In-shell Ask prefix (default `??`)
 - Opt-in **Share terminal context with Ask AI** (off by default)
-- **Startup → Restore tabs and splits from last session** (on by default): closing a window saves its tabs, splits, divider positions, focused pane and each shell's folder to `~/.config/el-terminal/session.json`; the next start reopens them. Only the first window restores (others start fresh), and launches with `--command` or `--working-directory` never restore. Running programs are not restarted, only shells in the same folders.
-- **Startup → Restore output and Ask chat** (on by default): each pane also gets back what it showed (up to 2,000 lines, as plain text) above a dim *restored from last session* line, and the Ask panel gets its conversation back, ready for follow-ups. Both are kept in `~/.local/state/el-terminal/scrollback/`, readable only by you, from closing the window until the next start, which deletes it; turning the setting off deletes it too
+- **Startup → Restore tabs and splits from last session** (on by default): closing a window saves its tabs, splits, divider positions, focused pane and each shell's folder to `~/.config/el-terminal/session.json`; the next start reopens them. Only the first window restores (others start fresh), and launches with `--command` or `--working-directory` never restore. Running programs (and profile commands) are not restarted, only shells in the same folders.
+- **Startup → Restore output and Ask chat** (on by default): each pane also gets back what it showed (up to 2,000 lines, as plain text) above a dim *restored from last session* line (for a pane with vim or less open, what was there before it), and the Ask panel gets its conversation back, ready for follow-ups. Both are kept in `~/.local/state/el-terminal/scrollback/`, readable only by you, from closing the window until the next start, which deletes it; turning the setting off deletes it too
 - **Notifications → Notify when a long command finishes in another tab** (on by default, after 10 s): when a command ends in a tab you're not looking at, its tab gets a highlighted dot; if the window is in the background you also get a desktop notification with the command, how long it took and the tab. Detection follows the shell's foreground process, so it works in any shell without setup; jobs suspended with Ctrl+Z don't count.
 - **Notifications → Notify when a program rings the bell in another tab** (on by default): a bell in a tab you're not looking at marks it the same way, with a desktop notification if the window is in the background (at most one every 3 s per tab)
 - Clicking a desktop notification raises the window and switches to its tab
@@ -68,8 +72,11 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Esc` in search | Close search and return to the terminal |
 | `Ctrl+Shift+T` | New tab |
 | `Ctrl+PageUp` / `PageDown` | Previous / next tab |
+| `Ctrl+Shift+PageUp` / `PageDown` | Move the tab left / right |
+| `Ctrl+Shift+Z` | Reopen the last closed tab |
 | `Ctrl+Shift+W` | Close pane (or tab if last pane) |
 | `Ctrl+Shift+R` / `D` | Split right / down |
+| `Ctrl+Shift+M` | Maximize the focused pane (on/off) |
 | `Alt+Left` / `Right` / `Up` / `Down` | Focus pane in that direction |
 | `Ctrl+Shift+,` | Settings |
 | `Ctrl+Shift+/` | Toggle Ask panel |
@@ -220,6 +227,8 @@ src/
   settings_ui.rs   # Settings dialog
   shortcuts.rs     # keyboard shortcuts: defaults, overrides, key matching
   theme_editor.rs  # color editing on the Appearance page
+  profiles.rs      # launch profiles
+  alt_screen.rs    # tells when a full-screen program is showing
   session.rs       # session restore (layout, pane output, Ask conversation)
   notify.rs        # desktop notifications and their clicks
   blur.rs          # Wayland compositor backdrop blur

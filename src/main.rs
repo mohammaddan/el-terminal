@@ -23,6 +23,8 @@ mod terminal_links;
 mod terminal_tab;
 mod theme_editor;
 mod welcome;
+mod alt_screen;
+mod profiles;
 
 use gtk4::gio;
 use gtk4::glib;

@@ -3,6 +3,7 @@
 //! VTE owns one PTY and paints whatever is written to its slave. The shell owns
 //! another PTY. This thread copies bytes between them and reports OSC 52.
 
+use crate::alt_screen::AltScreen;
 use crate::osc52::Osc52Sniffer;
 use crate::prompt_gap::PromptGap;
 use gtk4::gio;
@@ -12,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use vte4::prelude::*;
@@ -208,14 +209,44 @@ pub struct BridgeHandle {
     shell_foreground: Arc<AtomicBool>,
     /// Lines in the latest zsh prompt (1 when unknown).
     prompt_lines: Arc<AtomicUsize>,
+    /// Whether a full-screen program (vim, less) shows the alternate screen.
+    alt_screen: Arc<AtomicBool>,
+    /// The shell's directory when a line was last entered, for after it exits.
+    last_cwd: Arc<Mutex<Option<String>>>,
+    line: Arc<LineState>,
+}
+
+/// What the bridge knows about the shell's command line.
+#[derive(Default)]
+struct LineState {
+    /// The shell's line editor is reading.
+    editing: AtomicBool,
+    /// Enter was sent to the shell at least once.
+    entered: AtomicBool,
 }
 
 impl BridgeHandle {
     /// The shell's current directory, read from `/proc`. Works for every
     /// shell, unlike OSC 7, which needs shell integration (e.g. `vte.sh`).
+    /// Once the shell has exited, its directory when a line was last entered.
     pub fn shell_cwd(&self) -> Option<String> {
-        let path = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
-        path.to_str().map(str::to_string)
+        process_cwd(self.pid as i32).or_else(|| self.last_cwd.lock().ok()?.clone())
+    }
+
+    /// True while the shell's line editor waits for a command, as of the
+    /// bridge's last pass.
+    pub fn accepts_commands(&self) -> bool {
+        self.line.editing.load(Ordering::Relaxed)
+    }
+
+    /// Whether any line was entered, by typing or otherwise.
+    pub fn line_entered(&self) -> bool {
+        self.line.entered.load(Ordering::Relaxed)
+    }
+
+    /// True while a full-screen program shows the alternate screen.
+    pub fn on_alt_screen(&self) -> bool {
+        self.alt_screen.load(Ordering::Relaxed)
     }
 
     /// True while the shell is at its prompt (or reading a line), false while a
@@ -246,6 +277,25 @@ impl BridgeHandle {
     pub fn sync_size(&self) {
         let _ = write_all_fd(self.wake.as_raw_fd(), &[WAKE_RESIZE]);
     }
+}
+
+/// The plain POSIX shells read lines through the terminal itself.
+fn has_line_editor(shell: &str) -> bool {
+    let name = shell.rsplit('/').next().unwrap_or(shell);
+    !matches!(name, "sh" | "dash" | "ash")
+}
+
+/// zsh, bash and fish turn off both line buffering and echo while they edit a
+/// command line. A startup question (`read`) leaves at least echo on.
+fn in_line_editor(shell_master: i32) -> bool {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::tcgetattr(shell_master, &mut termios) } == 0;
+    known && termios.c_lflag & (libc::ICANON | libc::ECHO) == 0
+}
+
+fn process_cwd(pid: i32) -> Option<String> {
+    let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    path.to_str().map(str::to_string)
 }
 
 pub fn spawn(
@@ -285,6 +335,13 @@ pub fn spawn(
     let foreground_flag = shell_foreground.clone();
     let prompt_lines = Arc::new(AtomicUsize::new(1));
     let prompt_lines_flag = prompt_lines.clone();
+    let alt_screen = Arc::new(AtomicBool::new(false));
+    let alt_screen_flag = alt_screen.clone();
+    let last_cwd = Arc::new(Mutex::new(None));
+    let last_cwd_slot = last_cwd.clone();
+    let line = Arc::new(LineState::default());
+    let line_state = line.clone();
+    let line_editor = has_line_editor(shell);
     let wake_destroy = wake_w.clone();
     terminal.connect_destroy(move |_| {
         let _ = write_all_fd(wake_destroy.as_raw_fd(), &[WAKE_STOP]);
@@ -301,6 +358,10 @@ pub fn spawn(
                 pid as i32,
                 &foreground_flag,
                 &prompt_lines_flag,
+                &alt_screen_flag,
+                &last_cwd_slot,
+                &line_state,
+                line_editor,
                 on_event,
             );
         })
@@ -311,6 +372,9 @@ pub fn spawn(
         pid,
         shell_foreground,
         prompt_lines,
+        alt_screen,
+        last_cwd,
+        line,
     })
 }
 
@@ -322,6 +386,10 @@ fn run_bridge(
     shell_pid: i32,
     shell_foreground: &AtomicBool,
     prompt_lines: &AtomicUsize,
+    alt_screen: &AtomicBool,
+    last_cwd: &Mutex<Option<String>>,
+    line: &LineState,
+    line_editor: bool,
     on_event: impl Fn(BridgeEvent),
 ) {
     let mut commands = CommandTracker::new(shell_pid);
@@ -329,6 +397,7 @@ fn run_bridge(
     let mut to_shell = Vec::new();
     let mut osc = Osc52Sniffer::default();
     let mut gap = PromptGap::default();
+    let mut screen = AltScreen::default();
     let mut last_winsize = (0u16, 0u16);
     let mut scratch = [0u8; READ_CHUNK];
     // Set once the shell side reports EOF/EIO/HUP. The bridge then stops
@@ -418,6 +487,8 @@ fn run_bridge(
                     for text in osc.push(&scratch[..n]) {
                         on_event(BridgeEvent::Clipboard(text));
                     }
+                    screen.push(&scratch[..n]);
+                    alt_screen.store(screen.active(), Ordering::Relaxed);
                     let enabled = PROMPT_GAPS.load(Ordering::Relaxed)
                         && foreground_pgrp(shell_master.as_raw_fd()) == shell_pid;
                     let columns = usize::from(last_winsize.1);
@@ -435,6 +506,14 @@ fn run_bridge(
                 Ok(n) => {
                     // Typing ends the prompt.
                     gap.input_started();
+                    // Enter or Ctrl+D may end the shell; its folder can't be
+                    // read after that.
+                    if scratch[..n].iter().any(|b| matches!(b, b'\r' | b'\n' | 0x04)) {
+                        line.entered.store(true, Ordering::Relaxed);
+                        if let (Some(cwd), Ok(mut slot)) = (process_cwd(shell_pid), last_cwd.lock()) {
+                            *slot = Some(cwd);
+                        }
+                    }
                     to_shell.extend_from_slice(&scratch[..n]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -461,6 +540,10 @@ fn run_bridge(
             // Checked every pass, so a finish is seen within one poll timeout.
             let foreground = foreground_pgrp(shell_master.as_raw_fd());
             shell_foreground.store(foreground == shell_pid, Ordering::Relaxed);
+            line.editing.store(
+                !line_editor || in_line_editor(shell_master.as_raw_fd()),
+                Ordering::Relaxed,
+            );
             if let Some(done) =
                 commands.update(foreground, Instant::now(), describe_process, process_stopped)
             {
@@ -805,7 +888,7 @@ mod tests {
         let foreground = Arc::new(AtomicBool::new(false));
         let flag = foreground.clone();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, &flag, &AtomicUsize::new(1), move |event| {
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, &flag, &AtomicUsize::new(1), &AtomicBool::new(false), &Mutex::new(None), &LineState::default(), true, move |event| {
                 let _ = tx.send(event);
             });
         });
@@ -868,13 +951,16 @@ mod tests {
         let (wake_r, wake_w) = os_pipe().unwrap();
         set_nonblock(wake_r.as_raw_fd()).unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), &AtomicBool::new(false), &Mutex::new(None), &LineState::default(), true, |_| {});
         });
         let handle = BridgeHandle {
             wake: Arc::new(wake_w),
             pid: std::process::id(),
             shell_foreground: Arc::new(AtomicBool::new(false)),
             prompt_lines: Arc::new(AtomicUsize::new(1)),
+            alt_screen: Arc::new(AtomicBool::new(false)),
+            last_cwd: Arc::new(Mutex::new(None)),
+            line: Arc::default(),
         };
 
         let wait_for = |want: (u16, u16)| {
@@ -917,7 +1003,7 @@ mod tests {
 
         let (wake_r, _wake_w) = os_pipe().unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), |_| {});
+            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), &AtomicBool::new(false), &Mutex::new(None), &LineState::default(), true, |_| {});
         });
         bridge.join().unwrap();
 

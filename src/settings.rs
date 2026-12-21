@@ -403,6 +403,9 @@ pub struct AppSettings {
     /// list turns the action's shortcut off. Unlisted actions use defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// Named folders and commands to open in a new tab.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<crate::profiles::Profile>,
 }
 
 impl Default for AppSettings {
@@ -427,6 +430,7 @@ impl Default for AppSettings {
             prompt_separators: true,
             show_shortcuts: true,
             shortcuts: BTreeMap::new(),
+            profiles: Vec::new(),
         }
     }
 }
@@ -460,6 +464,7 @@ impl AppSettings {
         self.notify_after_secs = self.notify_after_secs.clamp(1, NOTIFY_AFTER_SECS_MAX);
         self.style.normalize();
         crate::shortcuts::normalize(&mut self.shortcuts);
+        crate::profiles::normalize(&mut self.profiles);
     }
 
     pub fn font_description(&self) -> String {

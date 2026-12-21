@@ -102,7 +102,7 @@ impl Node {
 
     /// Drop directories that no longer exist (the shell then starts in the
     /// default directory) and keep ratios in a usable range.
-    fn sanitize(&mut self) {
+    pub fn sanitize(&mut self) {
         match self {
             Node::Pane { cwd, output } => {
                 if cwd.as_deref().is_some_and(|dir| !Path::new(dir).is_dir()) {

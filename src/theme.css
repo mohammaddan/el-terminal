@@ -652,6 +652,32 @@ vte-terminal.broadcasting {
   background-color: alpha(@warning, 0.28);
 }
 
+.maximized-btn {
+  background-image: none;
+  background-color: alpha(@accent_blue, 0.18);
+  border: 1px solid alpha(@accent_blue, 0.5);
+  border-radius: 6px;
+  box-shadow: none;
+  color: @accent_blue;
+  padding: 0 8px;
+  min-height: 22px;
+  font-size: 12px;
+}
+
+.maximized-btn.attention {
+  background-color: alpha(@warning, 0.18);
+  border-color: alpha(@warning, 0.5);
+  color: @warning;
+}
+
+.maximized-btn:hover {
+  background-color: alpha(@accent_blue, 0.28);
+}
+
+.tab-pill.dragging {
+  background-color: alpha(@fg_primary, 0.16);
+}
+
 .tab-rename {
   padding: 6px;
 }

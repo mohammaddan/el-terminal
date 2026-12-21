@@ -17,6 +17,7 @@ pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn(f
     tab_section.append(Some("Previous Tab"), Some("win.prev-tab"));
     tab_section.append(Some("Next Tab"), Some("win.next-tab"));
     tab_section.append(Some("Rename Tab…"), Some("win.rename-tab"));
+    tab_section.append(Some("Reopen Closed Tab"), Some("win.reopen-tab"));
     tab_section.append(Some("Broadcast Input to Panes"), Some("win.broadcast"));
     tab_section.append(Some("Close Tab"), Some("win.close-tab"));
     menu.append_section(None, &tab_section);
@@ -24,6 +25,7 @@ pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn(f
     let split_section = gio::Menu::new();
     split_section.append(Some("Split Right"), Some("win.split-right"));
     split_section.append(Some("Split Down"), Some("win.split-down"));
+    split_section.append(Some("Maximize Pane (on/off)"), Some("win.maximize-pane"));
     split_section.append(Some("Close Pane"), Some("win.close-pane"));
     menu.append_section(None, &split_section);
 

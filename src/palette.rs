@@ -14,12 +14,16 @@ use std::rc::Rc;
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("New Tab", "new-tab", ""),
     ("Close Tab", "close-tab", ""),
+    ("Reopen Closed Tab", "reopen-tab", ""),
     ("Rename Tab…", "rename-tab", ""),
     ("Previous Tab", "prev-tab", ""),
     ("Next Tab", "next-tab", ""),
+    ("Move Tab Left", "move-tab-left", ""),
+    ("Move Tab Right", "move-tab-right", ""),
     ("Split Right", "split-right", ""),
     ("Split Down", "split-down", ""),
     ("Close Pane", "close-pane", ""),
+    ("Maximize Pane (on/off)", "maximize-pane", ""),
     ("Focus Pane Left", "focus-pane-left", ""),
     ("Focus Pane Right", "focus-pane-right", ""),
     ("Focus Pane Up", "focus-pane-up", ""),
@@ -36,6 +40,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Settings…", "settings", ""),
     ("Quit", "quit", ""),
 ];
+
+/// Widget name of a profile's row, followed by its index.
+const PROFILE_ROW: &str = "profile:";
 
 pub struct Palette {
     root: GtkBox,
@@ -82,7 +89,7 @@ impl Palette {
         });
 
         let filter = palette.entry.clone();
-        palette.list.set_filter_func(move |row| matches(&row.widget_name(), &filter.text()));
+        palette.list.set_filter_func(move |row| matches(&row_title(row), &filter.text()));
 
         palette.entry.connect_search_changed(clone!(
             #[weak]
@@ -173,7 +180,30 @@ impl Palette {
     fn run(&self, row: &ListBoxRow) {
         let action = row.widget_name().to_string();
         self.hide();
-        let _ = WidgetExt::activate_action(&self.window, &format!("win.{action}"), None);
+        let _ = match action.strip_prefix(PROFILE_ROW).and_then(|n| n.parse::<u32>().ok()) {
+            Some(index) => WidgetExt::activate_action(
+                &self.window,
+                "win.open-profile",
+                Some(&index.to_variant()),
+            ),
+            None => WidgetExt::activate_action(&self.window, &format!("win.{action}"), None),
+        };
+    }
+
+    /// List these launch profiles after the window's own actions.
+    pub fn set_profiles(&self, names: &[String]) {
+        for row in self.rows(false) {
+            if row.widget_name().starts_with(PROFILE_ROW) {
+                self.list.remove(&row);
+            }
+        }
+        for (index, name) in names.iter().enumerate() {
+            self.list.append(&command_row(
+                &format!("Open Profile: {name}"),
+                &format!("{PROFILE_ROW}{index}"),
+                "",
+            ));
+        }
     }
 
     fn visible_rows(&self) -> Vec<ListBoxRow> {
@@ -238,6 +268,9 @@ impl Palette {
         };
         for row in self.rows(false) {
             let action = row.widget_name();
+            if action.starts_with(PROFILE_ROW) {
+                continue;
+            }
             let Some(shortcut) = row
                 .child()
                 .and_then(|c| c.last_child())
@@ -257,7 +290,6 @@ impl Palette {
 
 fn command_row(title: &str, action: &str, hint: &str) -> ListBoxRow {
     let row = ListBoxRow::new();
-    // The action name doubles as the filter key; the title is searched too.
     row.set_widget_name(action);
     let content = GtkBox::new(Orientation::Horizontal, 12);
     content.add_css_class("palette-row");
@@ -272,19 +304,19 @@ fn command_row(title: &str, action: &str, hint: &str) -> ListBoxRow {
     row
 }
 
-/// Title of a command by its action name.
-fn title_of(action: &str) -> &'static str {
-    COMMANDS
-        .iter()
-        .find(|(_, a, _)| *a == action)
-        .map(|(title, _, _)| *title)
-        .unwrap_or("")
+/// The title a row shows.
+fn row_title(row: &ListBoxRow) -> String {
+    row.child()
+        .and_then(|content| content.first_child())
+        .and_downcast::<Label>()
+        .map(|label| label.text().to_string())
+        .unwrap_or_default()
 }
 
 /// Every word typed appears in the command's title (in any order, ignoring
 /// case), so "tab ren" finds "Rename Tab…".
-fn matches(action: &str, query: &str) -> bool {
-    let title = title_of(action).to_lowercase();
+fn matches(title: &str, query: &str) -> bool {
+    let title = title.to_lowercase();
     query
         .split_whitespace()
         .all(|word| title.contains(&word.to_lowercase()))
@@ -296,11 +328,10 @@ mod tests {
 
     #[test]
     fn query_words_match_in_any_order() {
-        assert!(matches("rename-tab", ""));
-        assert!(matches("rename-tab", "tab ren"));
-        assert!(matches("split-right", "SPLIT r"));
-        assert!(!matches("split-right", "down"));
-        assert!(!matches("no-such-action", "x"));
+        assert!(matches("Rename Tab…", ""));
+        assert!(matches("Rename Tab…", "tab ren"));
+        assert!(matches("Split Right", "SPLIT r"));
+        assert!(!matches("Split Right", "down"));
     }
 
     #[test]

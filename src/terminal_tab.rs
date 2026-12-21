@@ -418,6 +418,8 @@ struct CopyState {
     /// Latest OSC 52 text waiting on an open prompt. Newer writes replace it,
     /// so a chatty program shows one prompt, not a stack of them.
     osc52_pending: Option<String>,
+    /// Output from the last session shown at the top of this pane.
+    restored: Option<String>,
 }
 
 struct Drag {
@@ -509,6 +511,73 @@ pub fn shell_has_foreground(terminal: &Terminal) -> bool {
     })
 }
 
+/// Whether a full-screen program (vim, less) shows the alternate screen.
+pub fn on_alt_screen(terminal: &Terminal) -> bool {
+    BRIDGES.with(|map| {
+        map.borrow()
+            .get(&terminal_key(terminal))
+            .is_some_and(|(handle, _)| handle.on_alt_screen())
+    })
+}
+
+/// Put the normal screen back under a full-screen program, so its scrollback
+/// can be read. Only for a window that is closing: the program isn't told.
+pub fn leave_alt_screen(terminal: &Terminal) {
+    terminal.feed(b"\x1b[?1049l");
+}
+
+/// Whether the shell is reading a command line, not a question its startup
+/// files ask (such as oh-my-zsh's update check), which would take the first
+/// key typed as the answer.
+fn accepts_commands(terminal: &Terminal) -> bool {
+    BRIDGES.with(|map| {
+        map.borrow()
+            .get(&terminal_key(terminal))
+            .is_some_and(|(handle, _)| handle.shell_has_foreground() && handle.accepts_commands())
+    })
+}
+
+/// Type `command` and Enter in a new pane once its shell shows a prompt, so
+/// it lands in the shell's history and leaves a prompt when it ends.
+pub fn run_at_prompt(terminal: &Terminal, command: &str) {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+    /// Give up when the shell is still busy (its startup asks something).
+    const ATTEMPTS: u32 = 1200;
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return;
+    }
+    let weak = terminal.downgrade();
+    let attempts = Cell::new(0);
+    let ready = Cell::new(0);
+    glib::timeout_add_local(POLL, move || {
+        let Some(terminal) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        attempts.set(attempts.get() + 1);
+        // Twice in a row, so a prompt still being drawn is finished.
+        let at_prompt = accepts_commands(&terminal);
+        ready.set(if at_prompt { ready.get() + 1 } else { 0 });
+        if ready.get() < 2 {
+            return if attempts.get() < ATTEMPTS {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            };
+        }
+        feed_text(&terminal, &command);
+        // Enter once the line shows, so it is marked like a typed command.
+        let weak = weak.clone();
+        glib::timeout_add_local_once(POLL * 2, move || {
+            if let Some(terminal) = weak.upgrade() {
+                crate::prompt_marks::record(&terminal);
+                feed_text(&terminal, "\r");
+            }
+        });
+        glib::ControlFlow::Break
+    });
+}
+
 /// How many lines the pane's shell prompt takes (1 unless zsh shows more).
 pub fn prompt_lines(terminal: &Terminal) -> i64 {
     BRIDGES.with(|map| {
@@ -522,6 +591,18 @@ pub fn prompt_lines(terminal: &Terminal) -> i64 {
 /// [`session::OUTPUT_MAX_LINES`] rows, without the live prompt. `None` when
 /// there is nothing but the prompt.
 pub fn output_text(terminal: &Terminal) -> Option<String> {
+    // Nothing was run since the last restore: keep that text as it was, so
+    // its "restored" line and leftover prompts don't pile up.
+    let untouched = BRIDGES.with(|map| {
+        map.borrow()
+            .get(&terminal_key(terminal))
+            .is_some_and(|(handle, _)| !handle.line_entered())
+    });
+    if untouched {
+        if let Some(text) = with_copy_state(terminal, |state| state.restored.clone()) {
+            return Some(text);
+        }
+    }
     let (_, cursor_row) = terminal.cursor_position();
     // At the prompt, leave it out: the new shell prints its own.
     let end = if shell_has_foreground(terminal) {
@@ -547,8 +628,9 @@ pub fn output_text(terminal: &Terminal) -> Option<String> {
 /// under it, before the shell prints its first prompt.
 pub fn show_restored_output(terminal: &Terminal, text: &str) {
     let mut bytes = text.replace('\n', "\r\n");
-    bytes.push_str("\r\n\x1b[2m── restored from last session ──\x1b[0m\r\n");
+    bytes.push_str(&format!("\r\n\x1b[2m── restored from last session ──\x1b[0m\r\n"));
     terminal.feed(bytes.as_bytes());
+    with_copy_state(terminal, |state| state.restored = Some(text.to_string()));
 }
 
 /// The directory the pane's shell is in, if it is known to be local.

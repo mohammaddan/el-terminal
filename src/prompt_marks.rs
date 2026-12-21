@@ -464,7 +464,8 @@ pub fn jump(terminal: &Terminal, direction: Direction) -> bool {
     }
 }
 
-fn record(terminal: &Terminal) {
+/// Remember the line at the cursor as a command being entered.
+pub fn record(terminal: &Terminal) {
     if !terminal_tab::shell_has_foreground(terminal) {
         return;
     }

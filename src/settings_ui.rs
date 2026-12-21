@@ -13,6 +13,7 @@ use gtk4::{
     ListView, Orientation, PasswordEntry, PolicyType, ScrolledWindow, SpinButton, Stack,
     StackSidebar, StackTransitionType, Switch, Widget, Window,
 };
+use crate::profiles::Profile;
 use crate::shortcuts;
 use crate::theme_editor::ThemeEditor;
 use std::cell::{Cell, RefCell};
@@ -208,6 +209,10 @@ pub fn open_settings_dialog(
     let (keyboard, keyboard_content) = KeyboardPage::build(&dialog, &pages, &current.shortcuts);
     add_page(&pages, "keyboard", "Keyboard", &keyboard_content);
 
+    // Profiles
+    let (profiles, profiles_content) = ProfilesPage::build(&dialog, &current.profiles);
+    add_page(&pages, "profiles", "Profiles", &profiles_content);
+
     // Ask AI
     let endpoint_entry = entry(&current.llm_endpoint, "https://api.openai.com/v1");
     let key_entry = PasswordEntry::new();
@@ -349,6 +354,7 @@ pub fn open_settings_dialog(
             settings.show_shortcuts = shortcuts.is_active();
             settings.prompt_separators = separators.is_active();
             settings.shortcuts = keyboard.overrides();
+            settings.profiles = profiles.profiles();
             settings.clipboard_write = ClipboardWrite::ALL
                 .get(osc52_dropdown.selected() as usize)
                 .copied()
@@ -620,6 +626,138 @@ fn find_descendant<T: IsA<Widget>>(root: &impl IsA<Widget>) -> Option<T> {
     None
 }
 
+/// The fields of one profile.
+struct ProfileCard {
+    widget: Widget,
+    name: Entry,
+    folder: Entry,
+    command: Entry,
+}
+
+/// The Profiles page: a card per launch profile, and a button to add one.
+struct ProfilesPage {
+    dialog: glib::WeakRef<Window>,
+    list: GtkBox,
+    cards: RefCell<Vec<ProfileCard>>,
+}
+
+impl ProfilesPage {
+    fn build(dialog: &Window, current: &[Profile]) -> (Rc<Self>, Vec<Widget>) {
+        let page = Rc::new(Self {
+            dialog: dialog.downgrade(),
+            list: GtkBox::new(Orientation::Vertical, 18),
+            cards: RefCell::new(Vec::new()),
+        });
+        for profile in current {
+            page.add(profile);
+        }
+        let add = Button::with_label("Add Profile");
+        add.add_css_class("settings-btn");
+        add.set_halign(Align::Start);
+        // Strong: the button keeps the page alive as long as the dialog.
+        add.connect_clicked(clone!(
+            #[strong]
+            page,
+            move |_| {
+                let name = page.add(&Profile::default());
+                name.grab_focus();
+            }
+        ));
+        let content = vec![
+            hint("A profile opens a named tab in a folder and types a command at its prompt, such as an SSH login. Open one from the command palette or the menu."),
+            page.list.clone().upcast(),
+            add.upcast(),
+        ];
+        (page, content)
+    }
+
+    /// Append a card; returns its name field.
+    fn add(self: &Rc<Self>, profile: &Profile) -> Entry {
+        let name = entry(&profile.name, "Server");
+        let folder = entry(&profile.folder, "Home folder");
+        let command = entry(&profile.command, "ssh me@example.com");
+        let browse = Button::from_icon_name("folder-open-symbolic");
+        browse.add_css_class("settings-btn");
+        browse.set_tooltip_text(Some("Choose a folder"));
+        let folder_row = GtkBox::new(Orientation::Horizontal, 6);
+        folder_row.append(&folder);
+        folder_row.append(&browse);
+        let remove = Button::with_label("Remove");
+        remove.add_css_class("settings-btn");
+        remove.set_halign(Align::End);
+        let remove_row = GtkBox::new(Orientation::Vertical, 0);
+        remove_row.add_css_class("settings-row");
+        remove_row.append(&remove);
+
+        let widget = group(
+            None,
+            &[
+                stacked_row("Name", None, &name),
+                stacked_row("Folder", None, &folder_row),
+                stacked_row("Command", Some("Leave empty for just a shell"), &command),
+                remove_row.upcast(),
+            ],
+        );
+        self.list.append(&widget);
+
+        let dialog = self.dialog.clone();
+        browse.connect_clicked(clone!(
+            #[weak]
+            folder,
+            move |_| {
+                let chooser = gtk4::FileDialog::new();
+                chooser.set_title("Profile folder");
+                let start = Profile {
+                    folder: folder.text().to_string(),
+                    ..Profile::default()
+                };
+                if let Some(dir) = start.directory().filter(|dir| dir.is_dir()) {
+                    chooser.set_initial_folder(Some(&gtk4::gio::File::for_path(dir)));
+                }
+                chooser.select_folder(
+                    dialog.upgrade().as_ref(),
+                    None::<&gtk4::gio::Cancellable>,
+                    move |chosen| {
+                        if let Some(path) = chosen.ok().and_then(|file| file.path()) {
+                            folder.set_text(&path.to_string_lossy());
+                        }
+                    },
+                );
+            }
+        ));
+        remove.connect_clicked(clone!(
+            #[weak(rename_to = page)]
+            self,
+            #[weak]
+            widget,
+            move |_| {
+                page.list.remove(&widget);
+                page.cards.borrow_mut().retain(|card| card.widget != widget);
+            }
+        ));
+
+        self.cards.borrow_mut().push(ProfileCard {
+            widget,
+            name: name.clone(),
+            folder,
+            command,
+        });
+        name
+    }
+
+    fn profiles(&self) -> Vec<Profile> {
+        self.cards
+            .borrow()
+            .iter()
+            .map(|card| Profile {
+                name: card.name.text().to_string(),
+                folder: card.folder.text().to_string(),
+                command: card.command.text().to_string(),
+            })
+            .collect()
+    }
+}
+
 /// One row on the Keyboard page.
 struct ShortcutRow {
     action: &'static str,
@@ -699,11 +837,8 @@ impl KeyboardPage {
                 move |_| {
                     let action = page.rows[index].action;
                     page.recording.set(None);
-                    let defaults = {
-                        let mut overrides = page.overrides.borrow_mut();
-                        overrides.remove(action);
-                        shortcuts::accels_for(action, &overrides)
-                    };
+                    page.overrides.borrow_mut().remove(action);
+                    let defaults = shortcuts::defaults_for(action);
                     let taken = page.take_from_others(action, &defaults);
                     page.message.set_text(&taken.unwrap_or_default());
                     page.refresh();
