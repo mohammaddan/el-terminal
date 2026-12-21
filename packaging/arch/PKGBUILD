@@ -1,0 +1,35 @@
+# Builds from the source tree this file sits in, as the release workflow does:
+#
+#   cd packaging/arch && makepkg
+#
+# The version comes from Cargo.toml.
+
+pkgname=el-terminal
+pkgver=0
+pkgrel=1
+pkgdesc='Lightweight borderless terminal emulator (GTK4 + VTE)'
+arch=('x86_64')
+url='https://github.com/mohammaddan/el-terminal'
+license=('MIT')
+depends=('gtk4' 'vte4' 'glib2' 'cairo' 'pango' 'gcc-libs' 'glibc')
+makedepends=('cargo')
+options=('!lto' '!debug')
+
+_root() {
+    cd "$startdir/../.."
+}
+
+pkgver() {
+    _root
+    sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1
+}
+
+build() {
+    _root
+    cargo build --release --locked
+}
+
+package() {
+    _root
+    packaging/install.sh "$pkgdir" target/release/el-terminal
+}

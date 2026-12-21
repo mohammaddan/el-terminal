@@ -1,24 +1,36 @@
 #!/usr/bin/env bash
-# UI smoke test: drives a real El-Terminal window on a virtual X display and
-# checks the results through files the shells write, not screenshots.
+# UI smoke test: drives a real El-Terminal window and checks the results
+# through files the shells write, not screenshots.
 #
 #   tests/ui-smoke.sh [path/to/el-terminal]
 #
-# Needs Xvfb and xdotool. Everything runs in a throwaway HOME and XDG
-# folders with bash as the shell, so your own settings are never touched.
+# Settings, all optional:
+#   UI_SMOKE_SHELL    shell to run (default /bin/bash; zsh and fish work too)
+#   UI_SMOKE_BACKEND  x11 (default: Xvfb + xdotool) or wayland (headless
+#                     sway + wtype)
+#   UI_SMOKE_SSH      a command that logs in somewhere, e.g.
+#                     "ssh -p 2222 localhost"; typing, copy mode and Find in
+#                     All Tabs are then checked inside that session. Its
+#                     host must share this machine's files.
+#   UI_SMOKE_DISPLAY  X display to use (default :97)
+#
+# Everything runs in a throwaway HOME and XDG folders, so your own settings
+# are never touched.
 set -u
 
 BIN=$(realpath "${1:-target/debug/el-terminal}")
+SHELL_PATH=${UI_SMOKE_SHELL:-/bin/bash}
+BACKEND=${UI_SMOKE_BACKEND:-x11}
+SSH_COMMAND=${UI_SMOKE_SSH:-}
 WORK=$(mktemp -d)
 OUT=$WORK/out
 LOG=$WORK/app.log
-DISPLAY_NUM=${UI_SMOKE_DISPLAY:-:97}
 APP_PID=
-XVFB_PID=
+SERVER_PID=
 
 cleanup() {
     [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null
-    [ -n "$XVFB_PID" ] && kill "$XVFB_PID" 2>/dev/null
+    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
     rm -rf "${WORK:?}"
 }
 trap cleanup EXIT
@@ -42,20 +54,55 @@ wait_for() {
     return 1
 }
 
+# key ctrl+shift+x, key Down, key V: one key press with its modifiers.
+# Every wtype call adds a new virtual keyboard, and a key sent before the
+# app has loaded its keymap is lost, hence the pause (-s) before each one.
 key() {
-    xdotool key --clearmodifiers "$@"
+    if [ "$BACKEND" = wayland ]; then
+        local parts mods name args=() m
+        IFS=+ read -ra parts <<<"$1"
+        name=${parts[-1]}
+        mods=("${parts[@]:0:${#parts[@]}-1}")
+        # wtype -k ignores case (-k H sends h), so send a lone letter as text.
+        if [ ${#mods[@]} -eq 0 ] && [ ${#name} -eq 1 ]; then
+            wtype -s 150 -- "$name"
+            sleep 0.4
+            return
+        fi
+        for m in "${mods[@]}"; do args+=(-M "$m"); done
+        args+=(-k "$name")
+        for m in "${mods[@]}"; do args+=(-m "$m"); done
+        wtype -s 150 "${args[@]}"
+    else
+        xdotool key --clearmodifiers "$1"
+    fi
     sleep 0.4
+}
+
+type_text() {
+    if [ "$BACKEND" = wayland ]; then
+        wtype -s 150 -d 10 -- "$1"
+    else
+        xdotool type --delay 15 -- "$1"
+    fi
 }
 
 type_line() {
-    xdotool type --delay 15 "$1"
-    xdotool key Return
-    sleep 0.4
+    type_text "$1"
+    key Return
 }
 
-mkdir -p "$OUT" "$WORK/home" "$WORK/config/el-terminal" "$WORK/state" "$WORK/cache" \
-    "$WORK/a" "$WORK/b"
+mkdir -p "$OUT" "$WORK/home" "$WORK/config/el-terminal" "$WORK/config/fish" \
+    "$WORK/state" "$WORK/cache" "$WORK/a" "$WORK/b"
+# A short prompt and no greeting in each shell.
 printf "PS1='smoke\\\\$ '\n" >"$WORK/home/.bashrc"
+printf "PROMPT='smoke%%%% '\n" >"$WORK/home/.zshrc"
+cat >"$WORK/config/fish/config.fish" <<'EOF'
+set -g fish_greeting
+function fish_prompt
+    echo -n 'smoke> '
+end
+EOF
 
 # A profile with three panes in a grid; each reports its folder.
 cat >"$WORK/config/el-terminal/settings.json" <<EOF
@@ -83,14 +130,45 @@ cat >"$WORK/config/el-terminal/settings.json" <<EOF
 }
 EOF
 
-Xvfb "$DISPLAY_NUM" -screen 0 1200x800x24 >/dev/null 2>&1 &
-XVFB_PID=$!
-sleep 1
-
-export DISPLAY=$DISPLAY_NUM GDK_BACKEND=x11 HOME=$WORK/home SHELL=/bin/bash \
+export HOME=$WORK/home SHELL=$SHELL_PATH \
     XDG_CONFIG_HOME=$WORK/config XDG_STATE_HOME=$WORK/state XDG_CACHE_HOME=$WORK/cache \
     DBUS_SESSION_BUS_ADDRESS=disabled: GSETTINGS_BACKEND=memory GTK_A11Y=none
-unset WAYLAND_DISPLAY
+
+if [ "$BACKEND" = wayland ]; then
+    export XDG_RUNTIME_DIR=$WORK/run WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
+        WLR_RENDERER=pixman GDK_BACKEND=wayland
+    mkdir -m 700 "$XDG_RUNTIME_DIR"
+    unset DISPLAY WAYLAND_DISPLAY
+    echo 'output HEADLESS-1 resolution 1200x800' >"$WORK/sway.conf"
+    sway -c "$WORK/sway.conf" >"$WORK/sway.log" 2>&1 &
+    SERVER_PID=$!
+    socket=
+    for ((i = 0; i < 100; i++)); do
+        socket=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' | head -1)
+        [ -n "$socket" ] && break
+        sleep 0.1
+    done
+    [ -n "$socket" ] || { cat "$WORK/sway.log"; fail "sway did not start"; }
+    WAYLAND_DISPLAY=$(basename "$socket")
+    export WAYLAND_DISPLAY
+else
+    DISPLAY_NUM=${UI_SMOKE_DISPLAY:-:97}
+    Xvfb "$DISPLAY_NUM" -screen 0 1200x800x24 >/dev/null 2>&1 &
+    SERVER_PID=$!
+    sleep 1
+    export DISPLAY=$DISPLAY_NUM GDK_BACKEND=x11
+    unset WAYLAND_DISPLAY
+fi
+
+# 0. A crash leaves a report behind (debug builds crash on request).
+CRASHES=$WORK/state/el-terminal/crashes
+(cd "$WORK" && EL_TERMINAL_TEST_CRASH=1 timeout 20 "$BIN" >"$WORK/crash.log" 2>&1)
+REPORT=$(find "$CRASHES" -name 'crash-*.new.txt' 2>/dev/null | head -1)
+[ -n "$REPORT" ] || { cat "$WORK/crash.log"; fail "a crash left no report"; }
+grep -q '^Panic: test crash' "$REPORT" || fail "the report lacks the panic message"
+grep -q '^Version: ' "$REPORT" || fail "the report lacks the version"
+grep -qF "$HOME" "$REPORT" && fail "the report shows the home folder"
+pass "a crash saves a report"
 
 (cd "$WORK" && exec "$BIN" --profile smoke >"$LOG" 2>&1) &
 APP_PID=$!
@@ -102,28 +180,43 @@ wait_for "$OUT/pane3" 10 || fail "profile pane 3 did not run its command"
 [ "$(cat "$OUT/pane1")" = "$WORK/a" ] || fail "pane 1 is in $(cat "$OUT/pane1"), not $WORK/a"
 [ "$(cat "$OUT/pane2")" = "$WORK/a" ] || fail "pane 2 should share the profile's folder"
 [ "$(cat "$OUT/pane3")" = "$WORK/b" ] || fail "pane 3 is in $(cat "$OUT/pane3"), not $WORK/b"
-pass "--profile opens a three-pane layout in the right folders"
+pass "--profile opens a three-pane layout in the right folders ($(basename "$SHELL_PATH"), $BACKEND)"
+[ -e "$REPORT" ] && fail "the crash report wasn't mentioned at start"
+[ -n "$(find "$CRASHES" -name 'crash-*.txt' ! -name '*.new.txt')" ] || fail "the crash report is gone"
+pass "the next start mentions the crash"
 
-WINDOW=$(xdotool search --name El-Terminal | tail -1)
-[ -n "$WINDOW" ] || fail "no El-Terminal window"
-xdotool windowfocus "$WINDOW"
+if [ "$BACKEND" = x11 ]; then
+    WINDOW=$(xdotool search --name El-Terminal | tail -1)
+    [ -n "$WINDOW" ] || fail "no El-Terminal window"
+    xdotool windowfocus "$WINDOW"
+fi
 sleep 0.5
+
+# Optionally carry on inside a remote login.
+if [ -n "$SSH_COMMAND" ]; then
+    type_line "$SSH_COMMAND"
+    sleep 2
+    type_line "echo \$SSH_CONNECTION > $OUT/ssh"
+    wait_for "$OUT/ssh" 20 || fail "no shell answered over ssh"
+    pass "logged in with: $SSH_COMMAND"
+fi
 
 # 2. Typing reaches the focused shell.
 type_line "echo typed > $OUT/typed"
 wait_for "$OUT/typed" 10 || fail "typed command did not run"
 pass "typing reaches the shell"
 
-# 3. Copy mode: select the output line above the prompt, copy, paste it back.
-type_line "echo COPY-ME-123"
+# 3. Copy mode: select the line at the top of a cleared screen (whatever the
+# prompt looks like), copy it and paste it back.
+type_line "clear; echo COPY-ME-123"
+sleep 0.5
 key ctrl+shift+x
-key k
+key H
 key V
 key y
-xdotool type --delay 15 "printf '%s' \""
+type_text "printf '%s' \""
 key ctrl+shift+v
-xdotool type --delay 15 "\" > $OUT/copied"
-xdotool key Return
+type_line "\" > $OUT/copied"
 wait_for "$OUT/copied" 10 || fail "pasting the copy-mode text did not run"
 [ "$(cat "$OUT/copied")" = "COPY-ME-123" ] || fail "copy mode copied '$(cat "$OUT/copied")'"
 pass "copy mode copies the selected line"
@@ -131,19 +224,20 @@ pass "copy mode copies the selected line"
 # 4. Find in All Tabs: a match in another tab switches to it.
 key ctrl+shift+t
 sleep 1
-type_line "WHERE=second-tab; echo FIND-ME-42; seq 1 200"
+type_line "cd $WORK/b; echo FIND-ME-42; seq 1 200"
+sleep 0.5
 key ctrl+Page_Up
 key ctrl+shift+h
-xdotool type --delay 30 "FIND-ME-42"
+type_text "FIND-ME-42"
 sleep 1
 # The first result is the command line; the second its output.
 key Down
 key Return
 sleep 1
 key Escape
-type_line "echo \"[\$WHERE]\" > $OUT/where"
+type_line "pwd > $OUT/where"
 wait_for "$OUT/where" 10 || fail "no shell answered after Find in All Tabs"
-[ "$(cat "$OUT/where")" = "[second-tab]" ] || fail "Find in All Tabs left focus in '$(cat "$OUT/where")'"
+[ "$(cat "$OUT/where")" = "$WORK/b" ] || fail "Find in All Tabs left focus in $(cat "$OUT/where")"
 pass "Find in All Tabs jumps to the match's tab and gives focus back"
 
 # 5. Quitting saves the session.

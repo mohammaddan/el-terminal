@@ -5,6 +5,7 @@ mod blur;
 mod chrome;
 mod context_menu;
 mod copy_mode;
+mod crash;
 mod env_context;
 mod find_all;
 mod launch;
@@ -37,6 +38,8 @@ use launch::LaunchOptions;
 const APP_ID: &str = "com.elterminal.app";
 
 fn main() {
+    crash::install();
+
     // Independent windows so `el-terminal --working-directory=…` from the
     // file manager opens a fresh session instead of focusing an old one.
     let app = Application::builder()

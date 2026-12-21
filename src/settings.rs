@@ -214,11 +214,13 @@ fn load_theme_catalog() -> Vec<ThemePreset> {
     load_themes_from_dir(&user_themes_dir(), &mut presets);
 
     if presets.is_empty() {
-        panic!(
-            "no themes loaded; looked in {:?} and {}",
+        // A broken install shouldn't stop the terminal from opening.
+        eprintln!(
+            "el-terminal: no themes found in {:?} or {}; using the built-in default",
             bundled_themes_dirs(),
             user_themes_dir().display()
         );
+        presets.push(builtin_theme());
     }
 
     // Default-marked theme first for stable dropdown ordering.
@@ -228,6 +230,16 @@ fn load_theme_catalog() -> Vec<ThemePreset> {
 
     presets
 }
+
+/// The default theme, built into the binary.
+fn builtin_theme() -> ThemePreset {
+    let mut preset: ThemePreset = serde_json::from_str(BUILTIN_THEME)
+        .expect("themes/glass-dark.json is valid; a test checks it");
+    preset.style.normalize();
+    preset
+}
+
+const BUILTIN_THEME: &str = include_str!("../themes/glass-dark.json");
 
 fn load_themes_from_dir(dir: &Path, presets: &mut Vec<ThemePreset>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -523,6 +535,14 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_built_in_theme_loads() {
+        let theme = super::builtin_theme();
+        assert_eq!(theme.id, "glass-dark");
+        assert!(theme.default);
+    }
+
     use super::ClipboardWrite;
 
     #[derive(serde::Deserialize)]

@@ -178,6 +178,7 @@ enum PaneDir {
 }
 
 pub fn build_ui(app: &Application) {
+    crate::crash::maybe_crash_for_test();
     let launch_opts = launch::take();
     if let Some(dir) = launch_opts.working_directory.as_deref() {
         apply_working_directory(dir);
@@ -479,6 +480,19 @@ pub fn build_ui(app: &Application) {
         }
     } else if !restored {
         add_tab(&state);
+    }
+    if only_window {
+        let report = crate::crash::crash_dir().and_then(|dir| crate::crash::take_new(&dir));
+        if let (Some(report), Some(terminal)) = (report, active_terminal(&state)) {
+            terminal.feed(
+                format!(
+                    "\x1b[33mEl-Terminal crashed last time. The report is in {}.\r\n\
+                     Menu → Report a Bug… opens it as a GitHub issue for you to check and send.\x1b[0m\r\n",
+                    crate::crash::redact(&report.display().to_string())
+                )
+                .as_bytes(),
+            );
+        }
     }
     if only_window && !explicit_launch && state.settings.borrow().show_shortcuts {
         // Still in the same main loop turn as the spawn, so this is on screen
@@ -1083,6 +1097,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Explain Last Command"), Some("win.explain"));
     menu.append(Some("Command Palette…"), Some("win.palette"));
     menu.append(Some("Settings…"), Some("win.settings"));
+    menu.append(Some("Report a Bug…"), Some("win.report-bug"));
     menu.append(Some("Quit"), Some("win.quit"));
 
     let popover = gtk4::PopoverMenu::from_model(Some(&menu));
@@ -1129,6 +1144,14 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         window.close();
     });
     state.window.add_action(&quit);
+
+    // Opens a pre-filled issue in the browser; the user reads and sends it.
+    let report_bug = gio::SimpleAction::new("report-bug", None);
+    let window = state.window.clone();
+    report_bug.connect_activate(move |_, _| {
+        crate::terminal_links::open_uri(&crate::crash::issue_link(), &window);
+    });
+    state.window.add_action(&report_bug);
 
     let settings_action = gio::SimpleAction::new("settings", None);
     settings_action.connect_activate(clone!(

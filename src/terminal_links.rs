@@ -262,7 +262,7 @@ fn normalize_uri(text: &str) -> String {
     }
 }
 
-fn open_uri(uri: &str, window: &ApplicationWindow) {
+pub(crate) fn open_uri(uri: &str, window: &ApplicationWindow) {
     let uri = uri.trim();
     if uri.is_empty() {
         return;

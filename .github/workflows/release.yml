@@ -43,3 +43,55 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  rpm:
+    name: Build Fedora .rpm
+    runs-on: ubuntu-24.04
+    container: fedora:41
+    steps:
+      - name: Install build tools
+        run: dnf install -y rpm-build cargo rust gcc gtk4-devel vte291-gtk4-devel
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build .rpm
+        run: |
+          rpmbuild -bb \
+            --define "srcdir $PWD" \
+            --define "pkgversion ${GITHUB_REF_NAME#v}" \
+            packaging/rpm/el-terminal.spec
+          mkdir -p dist
+          find ~/rpmbuild/RPMS -name '*.rpm' -exec cp {} dist/ \;
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.rpm
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  arch:
+    name: Build Arch package
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed base-devel cargo gtk4 vte4 git
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # makepkg refuses to run as root.
+      - name: Build package
+        run: |
+          useradd -m builder
+          chown -R builder .
+          su builder -c "cd packaging/arch && makepkg --noconfirm"
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: packaging/arch/*.pkg.tar.zst
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

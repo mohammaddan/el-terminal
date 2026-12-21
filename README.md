@@ -138,6 +138,18 @@ Paths with spaces or Unicode work as normal arguments. For directories whose nam
 
 `--command` / `-e` runs `$SHELL -c …` in the first pane (window closes when it exits). The working directory is passed to VTE’s spawn API (not via `bash -c "cd …"`). New tabs inherit the same folder because the process cwd is updated.
 
+## Install a release
+
+Each [release](https://github.com/mohammaddan/el-terminal/releases) has packages for Ubuntu 24.04 (`.deb`), Fedora 41 (`.rpm`) and Arch Linux (`.pkg.tar.zst`):
+
+```bash
+sudo apt install ./el-terminal_*_amd64.deb          # Ubuntu / Debian
+sudo dnf install ./el-terminal-*.x86_64.rpm         # Fedora
+sudo pacman -U ./el-terminal-*-x86_64.pkg.tar.zst   # Arch
+```
+
+To build the Fedora or Arch package yourself, see `packaging/rpm/el-terminal.spec` and `packaging/arch/PKGBUILD`.
+
 ## Desktop integration (Ubuntu 24.04)
 
 ### Packages
@@ -190,6 +202,20 @@ as a direct argv list (safe for spaces, Unicode, and shell-special characters).
 ```bash
 ./packaging/test-desktop-integration.sh
 ```
+
+### UI smoke test
+
+`tests/ui-smoke.sh` drives a real window in a throwaway home folder and checks the results through files the shells write: a crash report, a three-pane profile, typing, copy mode, Find in All Tabs and saving the session. CI runs it with bash, zsh and fish, inside an ssh login, and under both X11 (Xvfb) and Wayland (headless sway).
+
+```bash
+tests/ui-smoke.sh target/debug/el-terminal                          # bash on Xvfb
+UI_SMOKE_SHELL=/usr/bin/fish tests/ui-smoke.sh target/debug/el-terminal
+UI_SMOKE_BACKEND=wayland tests/ui-smoke.sh target/debug/el-terminal # needs sway and wtype
+```
+
+## Crash reports
+
+If El-Terminal crashes, it saves a report (version, system, the error and a backtrace, with your home folder shown as `~`) under `~/.local/state/el-terminal/crashes/`, and says so when it next starts. **Menu → Report a Bug…** opens a pre-filled GitHub issue with it for you to read and send. Nothing is sent on its own.
 
 ## Ask AI setup
 
