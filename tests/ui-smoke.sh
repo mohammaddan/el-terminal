@@ -97,6 +97,10 @@ mkdir -p "$OUT" "$WORK/home" "$WORK/config/el-terminal" "$WORK/config/fish" \
 # A short prompt and no greeting in each shell.
 printf "PS1='smoke\\\\$ '\n" >"$WORK/home/.bashrc"
 printf "PROMPT='smoke%%%% '\n" >"$WORK/home/.zshrc"
+# Ubuntu's global zshrc runs compinit, which stops at an "insecure
+# directories" question on machines with group-writable completion folders
+# (GitHub's runners) and swallows the first command typed.
+echo 'skip_global_compinit=1' >"$WORK/home/.zshenv"
 cat >"$WORK/config/fish/config.fish" <<'EOF'
 set -g fish_greeting
 function fish_prompt
