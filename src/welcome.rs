@@ -10,19 +10,29 @@ enum Keys {
     Fixed(&'static str),
 }
 
-const ENTRIES: [(Keys, &str); 12] = [
+const ENTRIES: [(Keys, &str); 14] = [
     (Keys::Actions(&["palette"]), "All commands"),
     (Keys::Actions(&["quick-select"]), "Quick select"),
     (Keys::Actions(&["new-tab"]), "New tab"),
     (Keys::Actions(&["prev-tab", "next-tab"]), "Switch tab"),
-    (Keys::Actions(&["split-right", "split-down"]), "Split right/down"),
     (
-        Keys::Actions(&["focus-pane-left", "focus-pane-right", "focus-pane-up", "focus-pane-down"]),
+        Keys::Actions(&["split-right", "split-down"]),
+        "Split right/down",
+    ),
+    (
+        Keys::Actions(&[
+            "focus-pane-left",
+            "focus-pane-right",
+            "focus-pane-up",
+            "focus-pane-down",
+        ]),
         "Move between panes",
     ),
     (Keys::Actions(&["find"]), "Search scrollback"),
+    (Keys::Actions(&["find-all"]), "Search all tabs"),
     (Keys::Fixed("Ctrl+Shift+↑/↓"), "Jump between commands"),
     (Keys::Actions(&["copy", "paste"]), "Copy / paste"),
+    (Keys::Actions(&["copy-mode"]), "Copy mode"),
     (Keys::Fixed("Ctrl+=/-/0"), "Zoom"),
     (Keys::Actions(&["ask"]), "Ask panel"),
     (Keys::Actions(&["settings"]), "Settings"),
@@ -88,9 +98,17 @@ fn join(labels: Vec<String>) -> String {
 }
 
 fn render(rows: &[(String, &str)]) -> String {
-    let widest = rows.iter().map(|(keys, _)| keys.chars().count()).max().unwrap_or(0);
+    let widest = rows
+        .iter()
+        .map(|(keys, _)| keys.chars().count())
+        .max()
+        .unwrap_or(0);
     let key_width = MIN_KEY_WIDTH.max(widest + 2);
-    let longest_action = rows.iter().map(|(_, what)| what.chars().count()).max().unwrap_or(0);
+    let longest_action = rows
+        .iter()
+        .map(|(_, what)| what.chars().count())
+        .max()
+        .unwrap_or(0);
     // Two side by side, unless long keys make that wider than a default window.
     let per_line = if 2 + key_width * 2 + ACTION_WIDTH + longest_action <= MAX_WIDTH {
         2
@@ -128,9 +146,14 @@ mod tests {
     }
 
     fn default_label(action: &str) -> Option<String> {
-        let accel = crate::shortcuts::accels_for(action, &BTreeMap::new()).first()?.clone();
+        let accel = crate::shortcuts::accels_for(action, &BTreeMap::new())
+            .first()?
+            .clone();
         let (key, mods) = accel.rsplit_once('>').map(|(m, k)| (k, format!("{m}>")))?;
-        let mods = mods.replace("<Control>", "Ctrl+").replace("<Shift>", "Shift+").replace("<Alt>", "Alt+");
+        let mods = mods
+            .replace("<Control>", "Ctrl+")
+            .replace("<Shift>", "Shift+")
+            .replace("<Alt>", "Alt+");
         let key = match key {
             "slash" => "/".into(),
             "comma" => ",".into(),
@@ -146,8 +169,11 @@ mod tests {
     #[test]
     fn default_rows_fit_80_columns_two_by_two() {
         let lines = plain(&render(&rows(default_label)));
-        assert_eq!(lines.len(), 1 + 6 + 2);
-        assert!(lines.iter().all(|l| l.chars().count() <= MAX_WIDTH), "{lines:?}");
+        assert_eq!(lines.len(), 1 + 7 + 2);
+        assert!(
+            lines.iter().all(|l| l.chars().count() <= MAX_WIDTH),
+            "{lines:?}"
+        );
         assert!(lines[2].contains("Ctrl+PgUp/PgDn"), "{}", lines[2]);
         assert!(lines[3].contains("Ctrl+Shift+R/D") && lines[3].contains("Alt+Arrows"));
     }

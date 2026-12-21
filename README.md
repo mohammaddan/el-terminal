@@ -19,12 +19,14 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Reopen Closed Tab (`Ctrl+Shift+Z`): brings back the last closed tab, up to 20 of them, with its place, name, splits and folders. Its shells start fresh
 - Split panes within a tab (resizable; nestable)
 - Maximize a pane (`Ctrl+Shift+M`): the focused pane fills the tab while the others keep running; press it again, or click **Pane maximized** in the title bar, to bring them back. Splitting or moving to another pane also ends it. The button turns amber when a long command finishes, or the bell rings, in a hidden pane
-- Launch profiles (**Settings → Profiles**): a name, a folder and a command, such as an SSH login. Open one from the command palette or the menu; it gets its own named tab, and the command is typed at the prompt, so it is in the shell's history and a prompt is left when it ends
+- Launch profiles (**Settings → Profiles**): a named tab of one or more panes, each with a folder and a command, such as an SSH login or a dev server next to its log. Panes go side by side, stacked, or in a grid of two rows. Open one from the command palette, the menu, its own shortcut, or with `el-terminal --profile NAME`. Commands are typed at the prompt, so they are in the shell's history and a prompt is left when they end
 - Broadcast input (`Ctrl+Shift+B`): what you type or paste in one pane goes to every pane in the tab, e.g. to run the same commands on several servers. The panes get an amber frame, and a **Broadcasting** button in the title bar turns it off
 - Quick select (`Ctrl+Shift+Space`): letter labels over the URLs, file paths, git hashes and IP addresses on screen; type one to copy it, or type it in capitals to paste it at the prompt
 - Command palette (`Ctrl+Shift+P`): search every action by name and see its shortcut
 - Idle panes don't wake the CPU: nothing polls while the shell sits at a prompt
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
+- Find in all tabs (`Ctrl+Shift+H`): one search over the scrollback of every pane in the window; pick a line to go to its tab and pane, with the scrollback search on that match
+- Copy mode (`Ctrl+Shift+X`): move a cursor through the scrollback with the keyboard (`h` `j` `k` `l` or arrows, `w` `b` `e`, `0` `^` `$`, `gg` `G`, `H` `M` `L`, `Ctrl+U`/`D` half a page, `Ctrl+B`/`F` or PgUp/PgDn a page), select with `v` (or whole lines with `V`), and copy with `y` or Enter. With nothing selected, `y` copies the cursor's line. `Esc` or `q` leaves
 - Right-click context menu: Copy, Paste, Select All, Find, Copy Command Output, Explain with Ask (both for the command you right-clicked), New Tab, Reopen Closed Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Maximize Pane, Close Pane, Focus Left/Right/Up/Down
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
@@ -40,7 +42,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - OpenAI-compatible LLM: endpoint, API key, model
 - In-shell Ask prefix (default `??`)
 - Opt-in **Share terminal context with Ask AI** (off by default)
-- **Startup → Restore tabs and splits from last session** (on by default): closing a window saves its tabs, splits, divider positions, focused pane and each shell's folder to `~/.config/el-terminal/session.json`; the next start reopens them. Only the first window restores (others start fresh), and launches with `--command` or `--working-directory` never restore. Running programs (and profile commands) are not restarted, only shells in the same folders.
+- **Startup → Restore tabs and splits from last session** (on by default): closing a window saves its tabs, splits, divider positions, focused pane and each shell's folder to `~/.config/el-terminal/session.json`; the next start reopens them. Only the first window restores (others start fresh), and launches with `--command`, `--working-directory` or `--profile` never restore. Running programs (and profile commands) are not restarted, only shells in the same folders.
 - **Startup → Restore output and Ask chat** (on by default): each pane also gets back what it showed (up to 2,000 lines, as plain text) above a dim *restored from last session* line (for a pane with vim or less open, what was there before it), and the Ask panel gets its conversation back, ready for follow-ups. Both are kept in `~/.local/state/el-terminal/scrollback/`, readable only by you, from closing the window until the next start, which deletes it; turning the setting off deletes it too
 - **Notifications → Notify when a long command finishes in another tab** (on by default, after 10 s): when a command ends in a tab you're not looking at, its tab gets a highlighted dot; if the window is in the background you also get a desktop notification with the command, how long it took and the tab. Detection follows the shell's foreground process, so it works in any shell without setup; jobs suspended with Ctrl+Z don't count.
 - **Notifications → Notify when a program rings the bell in another tab** (on by default): a bell in a tab you're not looking at marks it the same way, with a desktop notification if the window is in the background (at most one every 3 s per tab)
@@ -67,6 +69,8 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Ctrl+Shift+C` / `V` | Copy / Paste |
 | `Ctrl+Shift+A` | Select all |
 | `Ctrl+Shift+F` | Search scrollback (prefills a one-line selection) |
+| `Ctrl+Shift+H` | Find in all tabs |
+| `Ctrl+Shift+X` | Copy mode: select and copy with the keyboard |
 | `Ctrl+Shift+↑` / `↓` | Jump to the previous / next command in the scrollback |
 | `Enter` / `Shift+Enter` in search | Previous (older) / next (newer) match; `Ctrl+Shift+G` / `Ctrl+G` also work |
 | `Esc` in search | Close search and return to the terminal |
@@ -89,7 +93,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Ctrl+scroll` | Zoom the pane under the mouse |
 | `?? …` + Enter | In-shell Ask (prefix configurable) |
 
-These are the defaults. Change any window shortcut in **Settings → Keyboard**.
+These are the defaults. Change any window shortcut in **Settings → Keyboard**; give a launch profile its own in **Settings → Profiles**.
 
 ![Screenshot](image3.png)
 
@@ -125,9 +129,12 @@ el-terminal --dir=/path/to/dir              # alias
 el-terminal --new-window                    # accepted; every launch is a new window
 el-terminal --command 'htop'                # or -e 'htop'
 el-terminal --working-directory ~/src --command 'ls -la'
+el-terminal --profile dev                   # open a launch profile (name, any case)
 ```
 
 Paths with spaces or Unicode work as normal arguments. For directories whose names start with `-`, use the equals form: `--working-directory=/-odd-name`.
+
+`--profile` opens that profile as the first tab, instead of restoring the last session; an unknown name opens a plain tab that says so.
 
 `--command` / `-e` runs `$SHELL -c …` in the first pane (window closes when it exits). The working directory is passed to VTE’s spawn API (not via `bash -c "cd …"`). New tabs inherit the same folder because the process cwd is updated.
 
@@ -227,7 +234,9 @@ src/
   settings_ui.rs   # Settings dialog
   shortcuts.rs     # keyboard shortcuts: defaults, overrides, key matching
   theme_editor.rs  # color editing on the Appearance page
-  profiles.rs      # launch profiles
+  profiles.rs      # launch profiles and their pane layouts
+  find_all.rs      # Find in all tabs
+  copy_mode.rs     # keyboard copy mode
   alt_screen.rs    # tells when a full-screen program is showing
   session.rs       # session restore (layout, pane output, Ask conversation)
   notify.rs        # desktop notifications and their clicks

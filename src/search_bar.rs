@@ -32,6 +32,31 @@ pub struct SearchBar {
     /// Terminal the current regex was set on, so it can be cleared when the
     /// user switches pane/tab or closes the bar. Weak: panes can close anytime.
     searched: RefCell<Option<glib::WeakRef<Terminal>>>,
+    /// The query last searched for, so a `search-changed` that changes
+    /// nothing (the entry can send two for one edit) doesn't start over.
+    searched_query: RefCell<String>,
+}
+
+/// A match Find in All Tabs wants shown.
+pub struct Jump {
+    pub query: String,
+    /// The whole line it is in, and how many lines the same as it there are
+    /// from it to the end (1 when it is the newest).
+    pub line: String,
+    pub line_from_end: usize,
+    /// Which match of the query it is, counting back from the newest.
+    pub match_from_end: usize,
+}
+
+/// One search in the walk to a match.
+#[derive(Clone)]
+enum Seek {
+    /// Search for the line itself.
+    Line(Regex),
+    /// Switch back to the query.
+    Query,
+    Older,
+    Newer,
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +125,7 @@ impl SearchBar {
             regex_btn,
             get_terminal: Box::new(get_terminal),
             searched: RefCell::new(None),
+            searched_query: RefCell::new(String::new()),
         });
         bar.wire(&older_btn, &newer_btn, &close_btn);
         bar
@@ -121,6 +147,89 @@ impl SearchBar {
         self.restart();
     }
 
+    /// Show the bar searching for `jump.query` (plain text, any case), on
+    /// its first match in the line Find in All Tabs picked.
+    pub fn show_match(self: &Rc<Self>, jump: Jump) {
+        self.case_btn.set_active(false);
+        self.regex_btn.set_active(false);
+        self.root.set_visible(true);
+        self.entry.set_text(&jump.query);
+        self.entry.grab_focus();
+        self.entry.set_position(-1);
+        let Some(terminal) = self.prepare() else {
+            return;
+        };
+        let line = format!("^{}\\s*$", escape_pattern(jump.line.trim_end()));
+        let mut actions: Vec<Seek> = match Regex::for_search(&line, PCRE2_MULTILINE) {
+            Ok(regex) => std::iter::once(Seek::Line(regex))
+                .chain(std::iter::repeat_n(
+                    Seek::Older,
+                    jump.line_from_end.saturating_sub(1),
+                ))
+                // The query's last match before the line, then the next
+                // one: the line's first.
+                .chain([Seek::Query, Seek::Older, Seek::Newer])
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let nth = jump.match_from_end;
+        let counting = move || {
+            std::iter::once(Seek::Query)
+                .chain(std::iter::repeat_n(Seek::Older, nth))
+                .collect::<Vec<_>>()
+        };
+        if actions.is_empty() {
+            actions = counting();
+        }
+        actions.reverse();
+        let actions = RefCell::new(actions);
+        terminal.unselect_all();
+        // VTE moves on from a match only once it has drawn the selection
+        // the last search made, so each search waits for the next frame.
+        let weak = Rc::downgrade(self);
+        let query = jump.query.clone();
+        let first = std::cell::Cell::new(true);
+        terminal.add_tick_callback(move |terminal, _| {
+            let Some(bar) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            // Typed over or closed meanwhile: leave the search alone.
+            if !bar.root.is_visible() || bar.entry.text() != query.as_str() {
+                return glib::ControlFlow::Break;
+            }
+            let Some(terminal) = terminal.downcast_ref::<Terminal>() else {
+                return glib::ControlFlow::Break;
+            };
+            let Some(action) = actions.borrow_mut().pop() else {
+                return glib::ControlFlow::Break;
+            };
+            let found = match action {
+                Seek::Line(regex) => {
+                    terminal.search_set_regex(Some(&regex), 0);
+                    terminal.search_find_previous()
+                }
+                Seek::Query => {
+                    bar.prepare();
+                    true
+                }
+                Seek::Older => terminal.search_find_previous(),
+                Seek::Newer => terminal.search_find_next(),
+            };
+            // The line isn't in the text as VTE searches it: count instead.
+            if first.replace(false) && !found {
+                let mut counted = counting();
+                counted.reverse();
+                *actions.borrow_mut() = counted;
+                terminal.unselect_all();
+            }
+            if actions.borrow().is_empty() {
+                bar.set_status(None);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     /// Hide the bar, drop the highlight regex and give focus back to the shell.
     pub fn close(&self) {
         self.root.set_visible(false);
@@ -133,9 +242,11 @@ impl SearchBar {
 
     fn wire(self: &Rc<Self>, older_btn: &Button, newer_btn: &Button, close_btn: &Button) {
         let weak = Rc::downgrade(self);
-        self.entry.connect_search_changed(move |_| {
+        self.entry.connect_search_changed(move |entry| {
             if let Some(bar) = weak.upgrade() {
-                bar.restart();
+                if *bar.searched_query.borrow() != entry.text().as_str() {
+                    bar.restart();
+                }
             }
         });
 
@@ -247,6 +358,7 @@ impl SearchBar {
 
         let query = self.entry.text();
         if query.is_empty() {
+            self.searched_query.borrow_mut().clear();
             terminal.search_set_regex(None, 0);
             self.set_status(None);
             return None;
@@ -265,10 +377,12 @@ impl SearchBar {
             Ok(regex) => {
                 terminal.search_set_regex(Some(&regex), 0);
                 terminal.search_set_wrap_around(true);
+                *self.searched_query.borrow_mut() = query.to_string();
                 *self.searched.borrow_mut() = Some(terminal.downgrade());
                 Some(terminal)
             }
             Err(_) => {
+                self.searched_query.borrow_mut().clear();
                 terminal.search_set_regex(None, 0);
                 self.set_status(Some("Invalid regex"));
                 None
@@ -303,6 +417,7 @@ impl SearchBar {
     }
 
     fn clear_searched(&self) {
+        self.searched_query.borrow_mut().clear();
         if let Some(terminal) = self.searched.borrow_mut().take().and_then(|w| w.upgrade()) {
             terminal.search_set_regex(None, 0);
         }
@@ -349,7 +464,10 @@ mod tests {
 
     #[test]
     fn leaves_plain_text_and_unicode_alone() {
-        assert_eq!(escape_pattern("error: file-not found"), "error: file-not found");
+        assert_eq!(
+            escape_pattern("error: file-not found"),
+            "error: file-not found"
+        );
         assert_eq!(escape_pattern("日本語 ✓"), "日本語 ✓");
     }
 }

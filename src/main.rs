@@ -1,14 +1,18 @@
+mod alt_screen;
 mod app;
 mod ask;
 mod blur;
 mod chrome;
 mod context_menu;
+mod copy_mode;
 mod env_context;
+mod find_all;
 mod launch;
 mod llm;
 mod notify;
 mod osc52;
 mod palette;
+mod profiles;
 mod prompt_gap;
 mod prompt_marks;
 mod pty_bridge;
@@ -23,8 +27,6 @@ mod terminal_links;
 mod terminal_tab;
 mod theme_editor;
 mod welcome;
-mod alt_screen;
-mod profiles;
 
 use gtk4::gio;
 use gtk4::glib;
@@ -67,6 +69,14 @@ fn main() {
         Some("COMMAND"),
     );
     app.add_main_option(
+        "profile",
+        glib::Char::from(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::String,
+        "Open a launch profile (see Settings → Profiles)",
+        Some("NAME"),
+    );
+    app.add_main_option(
         "new-window",
         glib::Char::from(0),
         glib::OptionFlags::NONE,
@@ -93,6 +103,12 @@ fn main() {
             }
         }
 
+        if let Ok(Some(name)) = dict.lookup::<String>("profile") {
+            if !name.trim().is_empty() {
+                opts.profile = Some(name);
+            }
+        }
+
         if dict.contains("new-window") {
             opts.new_window = true;
         }
@@ -103,7 +119,7 @@ fn main() {
 
     app.connect_startup(|_| {
         let provider = CssProvider::new();
-        provider.load_from_data(include_str!("theme.css"));
+        provider.load_from_string(include_str!("theme.css"));
         gtk4::style_context_add_provider_for_display(
             &gtk4::gdk::Display::default().expect("display"),
             &provider,

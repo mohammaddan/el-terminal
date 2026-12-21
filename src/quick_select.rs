@@ -32,8 +32,11 @@ struct Active {
     changed: Option<glib::SignalHandlerId>,
 }
 
+/// The pane showing labels, and their state.
+type ActivePane = (glib::WeakRef<Terminal>, Rc<RefCell<Active>>);
+
 thread_local! {
-    static ACTIVE: RefCell<Option<(glib::WeakRef<Terminal>, Rc<RefCell<Active>>)>> =
+    static ACTIVE: RefCell<Option<ActivePane>> =
         const { RefCell::new(None) };
 }
 
@@ -117,8 +120,16 @@ fn on_key(terminal: &Terminal, key: gtk4::gdk::Key) {
     // Shift alone (for a capital) and other modifiers don't count as a key.
     if matches!(
         key,
-        Key::Shift_L | Key::Shift_R | Key::Control_L | Key::Control_R | Key::Alt_L
-            | Key::Alt_R | Key::Super_L | Key::Super_R | Key::Caps_Lock | Key::ISO_Level3_Shift
+        Key::Shift_L
+            | Key::Shift_R
+            | Key::Control_L
+            | Key::Control_R
+            | Key::Alt_L
+            | Key::Alt_R
+            | Key::Super_L
+            | Key::Super_R
+            | Key::Caps_Lock
+            | Key::ISO_Level3_Shift
     ) {
         return;
     }
@@ -133,8 +144,15 @@ fn on_key(terminal: &Terminal, key: gtk4::gdk::Key) {
         let mut active = active.borrow_mut();
         active.typed.push(ch.to_ascii_lowercase());
         let typed = active.typed.clone();
-        let exact = active.hits.iter().find(|(label, _)| *label == typed).map(|(_, hit)| hit.text.clone());
-        let any = active.hits.iter().any(|(label, _)| label.starts_with(&typed));
+        let exact = active
+            .hits
+            .iter()
+            .find(|(label, _)| *label == typed)
+            .map(|(_, hit)| hit.text.clone());
+        let any = active
+            .hits
+            .iter()
+            .any(|(label, _)| label.starts_with(&typed));
         active.area.queue_draw();
         Some((exact, any))
     });
@@ -176,7 +194,11 @@ fn draw(active: &Active, terminal: &Terminal, area: &DrawingArea, cr: &gtk4::cai
     // with dark letters on it.
     let badge = area.color();
     let ink = gtk4::gdk::RGBA::new(0.06, 0.06, 0.08, 1.0);
-    cr.select_font_face("monospace", gtk4::cairo::FontSlant::Normal, gtk4::cairo::FontWeight::Bold);
+    cr.select_font_face(
+        "monospace",
+        gtk4::cairo::FontSlant::Normal,
+        gtk4::cairo::FontWeight::Bold,
+    );
     cr.set_font_size(cell_h * 0.72);
     for (label, hit) in &active.hits {
         let Some(rest) = label.strip_prefix(&active.typed) else {
@@ -185,7 +207,12 @@ fn draw(active: &Active, terminal: &Terminal, area: &DrawingArea, cr: &gtk4::cai
         let x = f64::from(origin.x()) + hit.col as f64 * cell_w;
         let y = f64::from(origin.y()) + hit.row as f64 * cell_h;
         let width = cell_w * label.chars().count() as f64 + 4.0;
-        cr.set_source_rgba(badge.red().into(), badge.green().into(), badge.blue().into(), 0.95);
+        cr.set_source_rgba(
+            badge.red().into(),
+            badge.green().into(),
+            badge.blue().into(),
+            0.95,
+        );
         rounded(cr, x - 1.0, y + 1.0, width, cell_h - 2.0, 3.0);
         let _ = cr.fill();
         cr.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), 1.0);
@@ -281,7 +308,9 @@ fn is_url(t: &str) -> bool {
     match t.split_once("://") {
         Some((scheme, rest)) => {
             !scheme.is_empty()
-                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
                 && rest.len() > 1
         }
         None => t.starts_with("www.") && t.len() > 6,
@@ -292,21 +321,24 @@ fn is_path(t: &str) -> bool {
     if t.len() < 2 || !t.chars().any(|c| c.is_alphabetic()) {
         return false;
     }
-    let rooted = t.starts_with('/') || t.starts_with("~/") || t.starts_with("./") || t.starts_with("../");
+    let rooted =
+        t.starts_with('/') || t.starts_with("~/") || t.starts_with("./") || t.starts_with("../");
     // A relative path like src/app.rs (or src/app.rs:12): a slash inside, and
     // a file name with an extension at the end.
     let relative = t.contains('/')
         && !t.starts_with('-')
         && t.rsplit('/').next().is_some_and(|name| {
             let name = name.split(':').next().unwrap_or(name);
-            name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+            name.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
         });
     rooted || relative
 }
 
 fn is_hash(t: &str) -> bool {
     (7..=40).contains(&t.len())
-        && t.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && t.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         && t.chars().any(|c| c.is_ascii_digit())
         && t.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -354,7 +386,10 @@ mod tests {
     use super::*;
 
     fn texts(screen: &str) -> Vec<String> {
-        find_hits(screen, 80, |_| 1).into_iter().map(|h| h.text).collect()
+        find_hits(screen, 80, |_| 1)
+            .into_iter()
+            .map(|h| h.text)
+            .collect()
     }
 
     #[test]
@@ -385,7 +420,11 @@ mod tests {
     #[test]
     fn positions_follow_wrapping_and_wide_characters() {
         // "ab" + a 20-column line wraps at 10 columns.
-        let hits = find_hits("ab\n0123456789 /tmp/x", 10, |c| if c == '界' { 2 } else { 1 });
+        let hits = find_hits(
+            "ab\n0123456789 /tmp/x",
+            10,
+            |c| if c == '界' { 2 } else { 1 },
+        );
         assert_eq!((hits[0].row, hits[0].col), (2, 1));
         let hits = find_hits("界界 /etc", 80, |c| if c == '界' { 2 } else { 1 });
         assert_eq!((hits[0].row, hits[0].col), (0, 5));
@@ -394,11 +433,17 @@ mod tests {
     #[test]
     fn newest_hits_get_single_letters_and_repeats_share_one() {
         let hits = find_hits("/a/x\n/b/y\n/a/x", 80, |_| 1);
-        let labels: Vec<_> = label_hits(hits).into_iter().map(|(l, h)| (l, h.text)).collect();
+        let labels: Vec<_> = label_hits(hits)
+            .into_iter()
+            .map(|(l, h)| (l, h.text))
+            .collect();
         assert_eq!(
             labels,
-            [("a".into(), "/a/x".into()), ("s".into(), "/b/y".into()), ("a".into(), "/a/x".into())]
-                as [(String, String); 3]
+            [
+                ("a".into(), "/a/x".into()),
+                ("s".into(), "/b/y".into()),
+                ("a".into(), "/a/x".into())
+            ] as [(String, String); 3]
         );
     }
 

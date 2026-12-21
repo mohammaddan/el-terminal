@@ -3,7 +3,7 @@ use vte4::prelude::*;
 use vte4::{Format, Terminal};
 
 /// High-level guess of what the active terminal pane is running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EnvKind {
     Shell,
     Postgres,
@@ -16,13 +16,8 @@ pub enum EnvKind {
     Ruby,
     Docker,
     /// Could not classify beyond "a terminal".
+    #[default]
     Unknown,
-}
-
-impl Default for EnvKind {
-    fn default() -> Self {
-        EnvKind::Unknown
-    }
 }
 
 impl EnvKind {

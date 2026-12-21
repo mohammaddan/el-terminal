@@ -1,21 +1,21 @@
 //! The Settings window: a sidebar of pages, each a scrolling list of grouped
 //! rows. Changes apply when you press Save; theme changes preview live.
 
+use crate::profiles::{Arrangement, ExtraPane, Profile};
 use crate::settings::{
     default_theme_id, theme_ids, theme_labels, AppSettings, ClipboardWrite, FONT_SIZE_MAX,
     FONT_SIZE_MIN, NOTIFY_AFTER_SECS_MAX,
 };
+use crate::shortcuts;
+use crate::theme_editor::ThemeEditor;
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, DropDown, Entry, EventControllerKey, EventControllerScroll,
-    EventControllerScrollFlags, FontDialog, Label, ListScrollFlags,
-    ListView, Orientation, PasswordEntry, PolicyType, ScrolledWindow, SpinButton, Stack,
-    StackSidebar, StackTransitionType, Switch, Widget, Window,
+    EventControllerScrollFlags, FontDialog, Label, ListScrollFlags, ListView, Orientation,
+    PasswordEntry, PolicyType, ScrolledWindow, SpinButton, Stack, StackSidebar,
+    StackTransitionType, Switch, Widget, Window,
 };
-use crate::profiles::Profile;
-use crate::shortcuts;
-use crate::theme_editor::ThemeEditor;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -88,8 +88,16 @@ pub fn open_settings_dialog(
     let mut appearance = vec![group(
         None,
         &[
-            row("Theme", Some("Colors of the window and the terminal"), &theme_dropdown),
-            row("Font", Some("Monospace fonts installed on this computer"), &font_button),
+            row(
+                "Theme",
+                Some("Colors of the window and the terminal"),
+                &theme_dropdown,
+            ),
+            row(
+                "Font",
+                Some("Monospace fonts installed on this computer"),
+                &font_button,
+            ),
             row(
                 "Font size",
                 Some("Ctrl+= and Ctrl+- zoom one pane without changing this"),
@@ -210,7 +218,7 @@ pub fn open_settings_dialog(
     add_page(&pages, "keyboard", "Keyboard", &keyboard_content);
 
     // Profiles
-    let (profiles, profiles_content) = ProfilesPage::build(&dialog, &current.profiles);
+    let (profiles, profiles_content) = ProfilesPage::build(&dialog, &current.profiles, &keyboard);
     add_page(&pages, "profiles", "Profiles", &profiles_content);
 
     // Ask AI
@@ -355,6 +363,12 @@ pub fn open_settings_dialog(
             settings.prompt_separators = separators.is_active();
             settings.shortcuts = keyboard.overrides();
             settings.profiles = profiles.profiles();
+            // A key a window action uses opens that action, not the profile.
+            for profile in &mut settings.profiles {
+                if shortcuts::conflict("", &profile.shortcut, &settings.shortcuts).is_some() {
+                    profile.shortcut.clear();
+                }
+            }
             settings.clipboard_write = ClipboardWrite::ALL
                 .get(osc52_dropdown.selected() as usize)
                 .copied()
@@ -603,7 +617,7 @@ fn wire_theme_dropdown_scroll_to_active(dropdown: &DropDown) {
             try_wire,
             move |_| try_wire()
         ));
-        glib::idle_add_local_once(move || try_wire());
+        glib::idle_add_local_once(try_wire);
     }
 }
 
@@ -632,6 +646,145 @@ struct ProfileCard {
     name: Entry,
     folder: Entry,
     command: Entry,
+    arrangement: DropDown,
+    /// Folder and command of each extra pane, with its row.
+    panes: Rc<RefCell<Vec<(Widget, Entry, Entry)>>>,
+    shortcut: Rc<ShortcutButton>,
+}
+
+/// A button showing a shortcut; click it, then press keys to change it.
+struct ShortcutButton {
+    button: Button,
+    accel: RefCell<String>,
+    recording: Cell<bool>,
+    message: Label,
+}
+
+impl ShortcutButton {
+    /// `taken` names what else uses a key, if anything.
+    fn build(accel: &str, taken: impl Fn(&str) -> Option<String> + 'static) -> Rc<Self> {
+        let button = Button::new();
+        button.add_css_class("settings-shortcut");
+        button.set_size_request(180, -1);
+        let message = Label::new(None);
+        message.add_css_class("settings-hint");
+        message.add_css_class("settings-message");
+        message.set_wrap(true);
+        message.set_xalign(0.0);
+        message.set_visible(false);
+        message.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
+        let this = Rc::new(Self {
+            button,
+            accel: RefCell::new(accel.to_string()),
+            recording: Cell::new(false),
+            message,
+        });
+        this.button.connect_clicked(clone!(
+            #[weak]
+            this,
+            move |_| {
+                this.recording.set(true);
+                this.message.set_text("");
+                this.refresh();
+            }
+        ));
+        this.button.connect_has_focus_notify(clone!(
+            #[weak]
+            this,
+            move |button| {
+                if !button.has_focus() && this.recording.replace(false) {
+                    this.refresh();
+                }
+            }
+        ));
+        let keys = EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(clone!(
+            #[weak]
+            this,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |controller, key, code, mods| {
+                if !this.recording.get() {
+                    return glib::Propagation::Proceed;
+                }
+                let display = controller.widget().map(|w| WidgetExt::display(&w));
+                this.on_key(display.as_ref(), key, code, mods, &taken);
+                glib::Propagation::Stop
+            }
+        ));
+        this.button.add_controller(keys);
+        this.refresh();
+        this
+    }
+
+    fn on_key(
+        &self,
+        display: Option<&gtk4::gdk::Display>,
+        key: gtk4::gdk::Key,
+        code: u32,
+        mods: gtk4::gdk::ModifierType,
+        taken: &dyn Fn(&str) -> Option<String>,
+    ) {
+        use gtk4::gdk::Key;
+        let plain = shortcuts::significant(mods).is_empty();
+        if key == Key::Escape && plain {
+            self.recording.set(false);
+            self.refresh();
+            return;
+        }
+        if matches!(key, Key::BackSpace | Key::Delete) && plain {
+            self.accel.borrow_mut().clear();
+            self.recording.set(false);
+            self.refresh();
+            return;
+        }
+        let Some(accel) = shortcuts::accel_from_press(display, key, code, mods) else {
+            return;
+        };
+        if !shortcuts::is_usable(&accel) {
+            self.message.set_text(
+                "Hold Ctrl, Alt or Super with the key, so typing still reaches the shell.",
+            );
+            return;
+        }
+        if shortcuts::is_reserved(&accel) {
+            self.message.set_text(&format!(
+                "{} is kept for zoom or jumping between commands. Try another key.",
+                shortcuts::label(&accel)
+            ));
+            return;
+        }
+        if let Some(other) = taken(&accel) {
+            self.message.set_text(&format!(
+                "{} is already used by {other}. Try another key.",
+                shortcuts::label(&accel)
+            ));
+            return;
+        }
+        self.message
+            .set_text(&shortcuts::shell_warning(&accel).unwrap_or_default());
+        *self.accel.borrow_mut() = accel;
+        self.recording.set(false);
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        if self.recording.get() {
+            self.button.set_label("Press keys…");
+            self.button.add_css_class("recording");
+            return;
+        }
+        self.button.remove_css_class("recording");
+        let accel = self.accel.borrow();
+        if accel.is_empty() {
+            self.button.set_label("None");
+            self.button.add_css_class("unset");
+        } else {
+            self.button.set_label(&shortcuts::label(&accel));
+            self.button.remove_css_class("unset");
+        }
+    }
 }
 
 /// The Profiles page: a card per launch profile, and a button to add one.
@@ -639,18 +792,28 @@ struct ProfilesPage {
     dialog: glib::WeakRef<Window>,
     list: GtkBox,
     cards: RefCell<Vec<ProfileCard>>,
+    /// For keys the window's own actions use.
+    keyboard: Rc<KeyboardPage>,
 }
 
 impl ProfilesPage {
-    fn build(dialog: &Window, current: &[Profile]) -> (Rc<Self>, Vec<Widget>) {
+    fn build(
+        dialog: &Window,
+        current: &[Profile],
+        keyboard: &Rc<KeyboardPage>,
+    ) -> (Rc<Self>, Vec<Widget>) {
         let page = Rc::new(Self {
             dialog: dialog.downgrade(),
             list: GtkBox::new(Orientation::Vertical, 18),
             cards: RefCell::new(Vec::new()),
+            keyboard: keyboard.clone(),
         });
         for profile in current {
             page.add(profile);
         }
+        let weak = Rc::downgrade(&page);
+        *keyboard.release_profile_key.borrow_mut() =
+            Some(Box::new(move |accel| weak.upgrade()?.release(accel)));
         let add = Button::with_label("Add Profile");
         add.add_css_class("settings-btn");
         add.set_halign(Align::Start);
@@ -664,11 +827,48 @@ impl ProfilesPage {
             }
         ));
         let content = vec![
-            hint("A profile opens a named tab in a folder and types a command at its prompt, such as an SSH login. Open one from the command palette or the menu."),
+            hint("A profile opens a named tab: one or more panes, each in a folder, with a command typed at its prompt, such as an SSH login or a dev server. Open one from the command palette, the menu, its shortcut, or with el-terminal --profile NAME."),
             page.list.clone().upcast(),
             add.upcast(),
         ];
         (page, content)
+    }
+
+    /// Take `accel` from the profile using it, for a window action; its name.
+    fn release(&self, accel: &str) -> Option<String> {
+        let cards = self.cards.borrow();
+        let card = cards
+            .iter()
+            .find(|card| shortcuts::same(&card.shortcut.accel.borrow(), accel))?;
+        card.shortcut.accel.borrow_mut().clear();
+        card.shortcut.message.set_text("");
+        card.shortcut.refresh();
+        let name = card.name.text().to_string();
+        Some(if name.is_empty() {
+            "without a name".into()
+        } else {
+            name
+        })
+    }
+
+    /// What uses `accel` other than the profile with this button.
+    fn taken(&self, accel: &str, own: &Rc<ShortcutButton>) -> Option<String> {
+        if let Some(action) = shortcuts::conflict("", accel, &self.keyboard.overrides()) {
+            return Some(shortcuts::title(action).to_string());
+        }
+        self.cards
+            .borrow()
+            .iter()
+            .filter(|card| !Rc::ptr_eq(&card.shortcut, own))
+            .find(|card| shortcuts::same(&card.shortcut.accel.borrow(), accel))
+            .map(|card| {
+                let name = card.name.text();
+                if name.is_empty() {
+                    "another profile".to_string()
+                } else {
+                    format!("the profile {name}")
+                }
+            })
     }
 
     /// Append a card; returns its name field.
@@ -676,18 +876,59 @@ impl ProfilesPage {
         let name = entry(&profile.name, "Server");
         let folder = entry(&profile.folder, "Home folder");
         let command = entry(&profile.command, "ssh me@example.com");
-        let browse = Button::from_icon_name("folder-open-symbolic");
-        browse.add_css_class("settings-btn");
-        browse.set_tooltip_text(Some("Choose a folder"));
-        let folder_row = GtkBox::new(Orientation::Horizontal, 6);
-        folder_row.append(&folder);
-        folder_row.append(&browse);
-        let remove = Button::with_label("Remove");
+        let folder_row = self.folder_field(&folder);
+
+        let weak_page = Rc::downgrade(self);
+        let own: Rc<RefCell<Option<std::rc::Weak<ShortcutButton>>>> = Rc::default();
+        let shortcut = ShortcutButton::build(
+            &profile.shortcut,
+            clone!(
+                #[strong]
+                own,
+                move |accel| {
+                    let page = weak_page.upgrade()?;
+                    let own = own.borrow().as_ref()?.upgrade()?;
+                    page.taken(accel, &own)
+                }
+            ),
+        );
+        *own.borrow_mut() = Some(Rc::downgrade(&shortcut));
+
+        let labels: Vec<&str> = Arrangement::ALL.iter().map(|a| a.label()).collect();
+        let arrangement = DropDown::from_strings(&labels);
+        let index = Arrangement::ALL
+            .iter()
+            .position(|a| *a == profile.arrangement)
+            .unwrap_or(0);
+        arrangement.set_selected(index as u32);
+
+        let pane_list = GtkBox::new(Orientation::Vertical, 0);
+        let panes: Rc<RefCell<Vec<(Widget, Entry, Entry)>>> = Rc::default();
+        let arrangement_row = row(
+            "Arrangement",
+            Some("How the panes share the tab"),
+            &arrangement,
+        );
+        let add_pane = Button::with_label("Add Pane");
+        add_pane.add_css_class("settings-btn");
+        add_pane.set_halign(Align::Start);
+        let remove = Button::with_label("Remove Profile");
         remove.add_css_class("settings-btn");
-        remove.set_halign(Align::End);
-        let remove_row = GtkBox::new(Orientation::Vertical, 0);
-        remove_row.add_css_class("settings-row");
-        remove_row.append(&remove);
+        let buttons = GtkBox::new(Orientation::Horizontal, 8);
+        buttons.add_css_class("settings-row");
+        let spacer = GtkBox::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        buttons.append(&add_pane);
+        buttons.append(&spacer);
+        buttons.append(&remove);
+
+        let shortcut_row = GtkBox::new(Orientation::Vertical, 6);
+        shortcut_row.append(&row(
+            "Shortcut",
+            Some("Opens it from anywhere in the window. Backspace turns it off."),
+            &shortcut.button,
+        ));
+        shortcut_row.append(&shortcut.message);
 
         let widget = group(
             None,
@@ -695,18 +936,109 @@ impl ProfilesPage {
                 stacked_row("Name", None, &name),
                 stacked_row("Folder", None, &folder_row),
                 stacked_row("Command", Some("Leave empty for just a shell"), &command),
-                remove_row.upcast(),
+                shortcut_row.upcast(),
+                pane_list.clone().upcast(),
+                arrangement_row.clone(),
+                buttons.upcast(),
             ],
         );
         self.list.append(&widget);
 
+        let add_pane_row = clone!(
+            #[weak(rename_to = page)]
+            self,
+            #[strong]
+            panes,
+            #[weak]
+            pane_list,
+            #[weak]
+            arrangement_row,
+            #[upgrade_or]
+            None,
+            move |pane: &ExtraPane| {
+                let folder = entry(&pane.folder, "Same folder");
+                let command = entry(&pane.command, "Command");
+                let fields = GtkBox::new(Orientation::Horizontal, 6);
+                fields.append(&page.folder_field(&folder));
+                fields.append(&command);
+                let drop = Button::from_icon_name("window-close-symbolic");
+                drop.add_css_class("settings-btn");
+                drop.set_tooltip_text(Some("Remove this pane"));
+                fields.append(&drop);
+                let number = panes.borrow().len() + 2;
+                let line = stacked_row(&format!("Pane {number}"), None, &fields);
+                pane_list.append(&line);
+                panes
+                    .borrow_mut()
+                    .push((line.clone(), folder, command.clone()));
+                arrangement_row.set_visible(true);
+                drop.connect_clicked(clone!(
+                    #[strong]
+                    panes,
+                    #[weak]
+                    pane_list,
+                    #[weak]
+                    line,
+                    #[weak]
+                    arrangement_row,
+                    move |_| {
+                        pane_list.remove(&line);
+                        panes.borrow_mut().retain(|(w, _, _)| *w != line);
+                        arrangement_row.set_visible(!panes.borrow().is_empty());
+                    }
+                ));
+                Some(command)
+            }
+        );
+        for pane in &profile.panes {
+            add_pane_row(pane);
+        }
+        arrangement_row.set_visible(!profile.panes.is_empty());
+        add_pane.connect_clicked(move |_| {
+            if let Some(command) = add_pane_row(&ExtraPane::default()) {
+                command.grab_focus();
+            }
+        });
+
+        remove.connect_clicked(clone!(
+            #[weak(rename_to = page)]
+            self,
+            #[weak]
+            widget,
+            move |_| {
+                page.list.remove(&widget);
+                page.cards.borrow_mut().retain(|card| card.widget != widget);
+            }
+        ));
+
+        self.cards.borrow_mut().push(ProfileCard {
+            widget,
+            name: name.clone(),
+            folder,
+            command,
+            arrangement,
+            panes,
+            shortcut,
+        });
+        name
+    }
+
+    /// A folder entry with a button that opens a folder chooser.
+    fn folder_field(&self, folder: &Entry) -> GtkBox {
+        let browse = Button::from_icon_name("folder-open-symbolic");
+        browse.add_css_class("settings-btn");
+        browse.set_tooltip_text(Some("Choose a folder"));
+        let field = GtkBox::new(Orientation::Horizontal, 6);
+        field.set_hexpand(true);
+        field.append(folder);
+        field.append(&browse);
         let dialog = self.dialog.clone();
         browse.connect_clicked(clone!(
             #[weak]
             folder,
             move |_| {
                 let chooser = gtk4::FileDialog::new();
-                chooser.set_title("Profile folder");
+                chooser.set_title("Folder");
                 let start = Profile {
                     folder: folder.text().to_string(),
                     ..Profile::default()
@@ -725,24 +1057,7 @@ impl ProfilesPage {
                 );
             }
         ));
-        remove.connect_clicked(clone!(
-            #[weak(rename_to = page)]
-            self,
-            #[weak]
-            widget,
-            move |_| {
-                page.list.remove(&widget);
-                page.cards.borrow_mut().retain(|card| card.widget != widget);
-            }
-        ));
-
-        self.cards.borrow_mut().push(ProfileCard {
-            widget,
-            name: name.clone(),
-            folder,
-            command,
-        });
-        name
+        field
     }
 
     fn profiles(&self) -> Vec<Profile> {
@@ -753,6 +1068,20 @@ impl ProfilesPage {
                 name: card.name.text().to_string(),
                 folder: card.folder.text().to_string(),
                 command: card.command.text().to_string(),
+                panes: card
+                    .panes
+                    .borrow()
+                    .iter()
+                    .map(|(_, folder, command)| ExtraPane {
+                        folder: folder.text().to_string(),
+                        command: command.text().to_string(),
+                    })
+                    .collect(),
+                arrangement: Arrangement::ALL
+                    .get(card.arrangement.selected() as usize)
+                    .copied()
+                    .unwrap_or_default(),
+                shortcut: card.shortcut.accel.borrow().clone(),
             })
             .collect()
     }
@@ -765,6 +1094,9 @@ struct ShortcutRow {
     reset: Button,
 }
 
+/// Takes a key from whatever profile has it, returning the profile's name.
+type ReleaseKey = Box<dyn Fn(&str) -> Option<String>>;
+
 /// The Keyboard page: every window action with its shortcut. Click a
 /// shortcut, then press the new keys; Backspace turns it off, Escape cancels.
 struct KeyboardPage {
@@ -773,6 +1105,8 @@ struct KeyboardPage {
     /// Index of the row waiting for a key press.
     recording: Cell<Option<usize>>,
     message: Label,
+    /// Takes a key from the launch profile using it; returns its name.
+    release_profile_key: RefCell<Option<ReleaseKey>>,
 }
 
 impl KeyboardPage {
@@ -823,6 +1157,7 @@ impl KeyboardPage {
             rows,
             recording: Cell::new(None),
             message,
+            release_profile_key: RefCell::new(None),
         });
 
         for (index, row) in page.rows.iter().enumerate() {
@@ -938,6 +1273,17 @@ impl KeyboardPage {
                 ));
             }
         }
+        drop(overrides);
+        if let Some(release) = self.release_profile_key.borrow().as_ref() {
+            for accel in accels {
+                if let Some(name) = release(accel) {
+                    notes.push(format!(
+                        "{} was used by the profile {name}, which no longer has it.",
+                        shortcuts::label(accel)
+                    ));
+                }
+            }
+        }
         (!notes.is_empty()).then(|| notes.join(" "))
     }
 
@@ -966,9 +1312,14 @@ impl KeyboardPage {
             return;
         }
         if matches!(key, Key::BackSpace | Key::Delete) && plain {
-            self.overrides.borrow_mut().insert(action.to_string(), Vec::new());
+            self.overrides
+                .borrow_mut()
+                .insert(action.to_string(), Vec::new());
             self.recording.set(None);
-            self.message.set_text(&format!("{} has no shortcut now.", shortcuts::title(action)));
+            self.message.set_text(&format!(
+                "{} has no shortcut now.",
+                shortcuts::title(action)
+            ));
             self.refresh();
             return;
         }
@@ -977,8 +1328,9 @@ impl KeyboardPage {
             return;
         };
         if !shortcuts::is_usable(&accel) {
-            self.message
-                .set_text("Hold Ctrl, Alt or Super with the key, so typing still reaches the shell.");
+            self.message.set_text(
+                "Hold Ctrl, Alt or Super with the key, so typing still reaches the shell.",
+            );
             return;
         }
         if shortcuts::is_reserved(&accel) {
@@ -1022,7 +1374,12 @@ impl KeyboardPage {
                     row.button.remove_css_class("unset");
                 }
             }
-            row.reset.set_opacity(if overrides.contains_key(row.action) { 1.0 } else { 0.0 });
+            row.reset
+                .set_opacity(if overrides.contains_key(row.action) {
+                    1.0
+                } else {
+                    0.0
+                });
             row.reset.set_sensitive(overrides.contains_key(row.action));
         }
     }

@@ -123,7 +123,10 @@ mod tests {
         let mut gap = PromptGap::default();
         let mark = prompt(60);
         // The first prompt has nothing above it.
-        assert_eq!(run(&mut gap, &format!("{mark}$ "), true), format!("{mark}$ "));
+        assert_eq!(
+            run(&mut gap, &format!("{mark}$ "), true),
+            format!("{mark}$ ")
+        );
         assert_eq!(
             run(&mut gap, &format!("\r\nhi\r\n{mark}$ "), true),
             format!("\r\nhi\r\n{mark}\x1b[K\r\n$ ")
@@ -138,7 +141,11 @@ mod tests {
     fn counts_the_lines_of_a_prompt_until_typing_starts() {
         let mut gap = PromptGap::default();
         assert_eq!(gap.prompt_lines(), 1);
-        run(&mut gap, &format!("out\r\n{}~/src main\r\n❯ ", prompt(60)), true);
+        run(
+            &mut gap,
+            &format!("out\r\n{}~/src main\r\n❯ ", prompt(60)),
+            true,
+        );
         assert_eq!(gap.prompt_lines(), 2);
         gap.input_started();
         run(&mut gap, "ls\r\nfile\r\n", true);

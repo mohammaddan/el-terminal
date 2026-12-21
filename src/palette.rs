@@ -4,8 +4,8 @@
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, EventControllerKey, Label, ListBox, ListBoxRow, Orientation,
-    PolicyType, PropagationPhase, ScrolledWindow, SearchEntry, SelectionMode,
+    Align, Box as GtkBox, EventControllerKey, Label, ListBox, ListBoxRow, Orientation, PolicyType,
+    PropagationPhase, ScrolledWindow, SearchEntry, SelectionMode,
 };
 use std::rc::Rc;
 
@@ -30,11 +30,17 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Focus Pane Down", "focus-pane-down", ""),
     ("Broadcast Input to Panes", "broadcast", ""),
     ("Find in Scrollback…", "find", ""),
+    ("Find in All Tabs…", "find-all", ""),
     ("Copy", "copy", ""),
     ("Paste", "paste", ""),
     ("Select All", "select-all", ""),
     ("Copy Last Command's Output", "copy-output", ""),
-    ("Quick Select (copy a URL, path or hash)", "quick-select", ""),
+    (
+        "Quick Select (copy a URL, path or hash)",
+        "quick-select",
+        "",
+    ),
+    ("Copy Mode (select with the keyboard)", "copy-mode", ""),
     ("Ask…", "ask", ""),
     ("Explain Last Command", "explain", ""),
     ("Settings…", "settings", ""),
@@ -89,7 +95,9 @@ impl Palette {
         });
 
         let filter = palette.entry.clone();
-        palette.list.set_filter_func(move |row| matches(&row_title(row), &filter.text()));
+        palette
+            .list
+            .set_filter_func(move |row| matches(&row_title(row), &filter.text()));
 
         palette.entry.connect_search_changed(clone!(
             #[weak]
@@ -180,7 +188,10 @@ impl Palette {
     fn run(&self, row: &ListBoxRow) {
         let action = row.widget_name().to_string();
         self.hide();
-        let _ = match action.strip_prefix(PROFILE_ROW).and_then(|n| n.parse::<u32>().ok()) {
+        let _ = match action
+            .strip_prefix(PROFILE_ROW)
+            .and_then(|n| n.parse::<u32>().ok())
+        {
             Some(index) => WidgetExt::activate_action(
                 &self.window,
                 "win.open-profile",
@@ -191,17 +202,18 @@ impl Palette {
     }
 
     /// List these launch profiles after the window's own actions.
-    pub fn set_profiles(&self, names: &[String]) {
+    /// Each profile's name and shortcut.
+    pub fn set_profiles(&self, profiles: &[(String, String)]) {
         for row in self.rows(false) {
             if row.widget_name().starts_with(PROFILE_ROW) {
                 self.list.remove(&row);
             }
         }
-        for (index, name) in names.iter().enumerate() {
+        for (index, (name, shortcut)) in profiles.iter().enumerate() {
             self.list.append(&command_row(
                 &format!("Open Profile: {name}"),
                 &format!("{PROFILE_ROW}{index}"),
-                "",
+                &crate::shortcuts::label(shortcut),
             ));
         }
     }

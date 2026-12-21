@@ -52,8 +52,8 @@ pub fn setup(terminal: &Terminal, link_color: &str) {
 pub fn wire_clicks(terminal: &Terminal, window: &ApplicationWindow) {
     let click = GestureClick::new();
     click.set_button(0); // all buttons
-    // Weak: the gesture lives on the terminal, so a strong ref would keep the
-    // terminal (and its shell) alive after its pane is closed.
+                         // Weak: the gesture lives on the terminal, so a strong ref would keep the
+                         // terminal (and its shell) alive after its pane is closed.
     click.connect_pressed(glib::clone!(
         #[weak]
         terminal,
@@ -72,11 +72,11 @@ pub fn wire_clicks(terminal: &Terminal, window: &ApplicationWindow) {
 
             // Left-click opens only with Ctrl. Deny the sequence so this gesture
             // does not keep the press and block drag-to-select.
-            if button == gdk::BUTTON_PRIMARY as u32 && !ctrl {
+            if button == gdk::BUTTON_PRIMARY && !ctrl {
                 gesture.set_state(gtk4::EventSequenceState::Denied);
                 return;
             }
-            if button != gdk::BUTTON_PRIMARY as u32 && button != gdk::BUTTON_MIDDLE as u32 {
+            if button != gdk::BUTTON_PRIMARY && button != gdk::BUTTON_MIDDLE {
                 return;
             }
 

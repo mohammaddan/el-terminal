@@ -315,8 +315,11 @@ pub enum ClipboardWrite {
 
 impl ClipboardWrite {
     /// Order shown in the Settings dropdown.
-    pub const ALL: [ClipboardWrite; 3] =
-        [ClipboardWrite::Ask, ClipboardWrite::Allow, ClipboardWrite::Deny];
+    pub const ALL: [ClipboardWrite; 3] = [
+        ClipboardWrite::Ask,
+        ClipboardWrite::Allow,
+        ClipboardWrite::Deny,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -539,7 +542,10 @@ mod tests {
         for value in ClipboardWrite::ALL {
             let json = serde_json::to_string(&value).unwrap();
             assert_eq!(json, format!("\"{}\"", format!("{value:?}").to_lowercase()));
-            assert_eq!(serde_json::from_str::<ClipboardWrite>(&json).unwrap(), value);
+            assert_eq!(
+                serde_json::from_str::<ClipboardWrite>(&json).unwrap(),
+                value
+            );
         }
     }
 }

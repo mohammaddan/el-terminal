@@ -366,9 +366,9 @@ pub fn acquire_instance_lock() -> (Option<InstanceLock>, bool) {
 /// anything that is not a `file://` URI.
 pub fn local_dir_from_uri(uri: &str, local_host: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
-    let (host, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => return None,
+    let (host, path) = {
+        let i = rest.find('/')?;
+        (&rest[..i], &rest[i..])
     };
     let host_ok = host.is_empty()
         || host.eq_ignore_ascii_case("localhost")
@@ -468,7 +468,10 @@ mod tests {
 
     #[test]
     fn rejects_unknown_versions_empty_sessions_and_garbage() {
-        assert!(parse(r#"{"version":2,"active_tab":0,"tabs":[{"focused_pane":0,"root":{"type":"pane"}}]}"#).is_none());
+        assert!(parse(
+            r#"{"version":2,"active_tab":0,"tabs":[{"focused_pane":0,"root":{"type":"pane"}}]}"#
+        )
+        .is_none());
         assert!(parse(r#"{"version":1,"active_tab":0,"tabs":[]}"#).is_none());
         assert!(parse("not json").is_none());
     }
@@ -503,7 +506,8 @@ mod tests {
     #[test]
     fn old_sessions_load_and_new_fields_round_trip() {
         // A v1.15 file: no output.
-        let old = r#"{"version":1,"active_tab":0,"tabs":[{"focused_pane":0,"root":{"type":"pane"}}]}"#;
+        let old =
+            r#"{"version":1,"active_tab":0,"tabs":[{"focused_pane":0,"root":{"type":"pane"}}]}"#;
         assert_eq!(parse(old).unwrap().tabs[0].root, pane(None));
 
         let session = Session::new(
@@ -524,7 +528,13 @@ mod tests {
     #[test]
     fn output_names_cannot_leave_the_output_dir() {
         assert!(is_output_name("pane-12.txt"));
-        for bad in ["../x.txt", "pane-.txt", "pane-1/../../x.txt", "pane-1.txt.bak", "x.txt"] {
+        for bad in [
+            "../x.txt",
+            "pane-.txt",
+            "pane-1/../../x.txt",
+            "pane-1.txt.bak",
+            "x.txt",
+        ] {
             assert!(!is_output_name(bad), "{bad}");
         }
         let json = r#"{"version":1,"active_tab":0,"tabs":[{"focused_pane":0,"root":{"type":"pane","output":"../../.ssh/id_rsa"}}]}"#;
@@ -538,7 +548,10 @@ mod tests {
         assert_eq!(tail_output(text, 100, 1000), "one\ntwo\nthree\nfour");
         assert_eq!(tail_output(text, 100, 10), "three\nfour");
         assert_eq!(tail_output("abcdef", 100, 3), "def");
-        assert_eq!(tail_output("\n  \n\n  indented\nx", 100, 1000), "  indented\nx");
+        assert_eq!(
+            tail_output("\n  \n\n  indented\nx", 100, 1000),
+            "  indented\nx"
+        );
         assert_eq!(tail_output("ééé", 100, 3), "é");
         assert_eq!(clean_output("a\x1b[31mred\x07\r\nb\tc"), "a[31mred\nb\tc");
     }

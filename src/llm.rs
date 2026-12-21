@@ -210,7 +210,11 @@ pub fn chat_streaming(
 
 /// The system prompt, then each earlier question and answer, then the new
 /// question.
-fn chat_messages<'a>(system: &'a str, history: &'a [Turn], prompt: &'a str) -> Vec<ChatMessage<'a>> {
+fn chat_messages<'a>(
+    system: &'a str,
+    history: &'a [Turn],
+    prompt: &'a str,
+) -> Vec<ChatMessage<'a>> {
     let mut messages = vec![ChatMessage {
         role: "system",
         content: system,
@@ -234,7 +238,10 @@ fn chat_messages<'a>(system: &'a str, history: &'a [Turn], prompt: &'a str) -> V
 
 /// Read a response body line by line, reporting the assembled reply each time
 /// a streamed (SSE) piece arrives. Returns the whole body.
-fn read_streaming(reader: impl std::io::Read, on_partial: &mut impl FnMut(&str)) -> std::io::Result<String> {
+fn read_streaming(
+    reader: impl std::io::Read,
+    on_partial: &mut impl FnMut(&str),
+) -> std::io::Result<String> {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(reader);
     let mut body = String::new();
@@ -271,7 +278,8 @@ fn sse_piece(line: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Runnable command strings only (tests / helpers).
+/// Runnable command strings only (for tests).
+#[cfg(test)]
 pub fn parse_commands(content: &str) -> Result<Vec<String>, String> {
     let reply = parse_reply(content)?;
     let cmds: Vec<String> = reply

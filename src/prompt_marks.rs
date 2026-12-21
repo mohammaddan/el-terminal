@@ -404,8 +404,7 @@ fn line_start(terminal: &Terminal, pane: &PaneMarks, row: i64) -> i64 {
             break;
         }
         // VTE puts a newline between rows unless the first one wrapped.
-        let (text, _) =
-            terminal.text_range_format(Format::Text, start - 1, 0, start, columns);
+        let (text, _) = terminal.text_range_format(Format::Text, start - 1, 0, start, columns);
         if text.is_none_or(|text| text.trim_end_matches('\n').contains('\n')) {
             break;
         }
@@ -417,8 +416,7 @@ fn line_start(terminal: &Terminal, pane: &PaneMarks, row: i64) -> i64 {
 /// Whether `text` at `row` continues the command entered just above it: a
 /// shell's secondary prompt (`> `, zsh's `for> `) directly below that line.
 fn is_continuation(last: Option<Entered>, row: i64, text: &str) -> bool {
-    last.is_some_and(|last| !last.ambiguous && row == last.end + 1)
-        && looks_like_continuation(text)
+    last.is_some_and(|last| !last.ambiguous && row == last.end + 1) && looks_like_continuation(text)
 }
 
 fn looks_like_continuation(text: &str) -> bool {
@@ -453,7 +451,9 @@ pub fn jump(terminal: &Terminal, direction: Direction) -> bool {
             .map(|mark| mark.top() - pane.offset)
             .collect::<Vec<_>>()
     });
-    let max_top = (adjustment.upper() - adjustment.page_size()).max(0.0).round() as i64;
+    let max_top = (adjustment.upper() - adjustment.page_size())
+        .max(0.0)
+        .round() as i64;
     let current = adjustment.value().round() as i64;
     match jump_target(&tops, current, max_top, direction) {
         Some(top) => {
@@ -485,8 +485,7 @@ pub fn record(terminal: &Terminal) {
             return;
         }
         pane.settling = if row == cursor_row {
-            let (typed, _) =
-                terminal.text_range_format(Format::Text, row, 0, row, cursor_column);
+            let (typed, _) = terminal.text_range_format(Format::Text, row, 0, row, cursor_column);
             typed.map(|typed| typed.trim_end().to_string())
         } else {
             Some(text.clone())
@@ -510,6 +509,22 @@ pub fn record(terminal: &Terminal) {
             pane.marks.drain(..extra);
         }
     });
+}
+
+/// The absolute row at scroll position 0, as well as it is known: exact
+/// while the view is at the bottom.
+pub fn row_offset(terminal: &Terminal) -> i64 {
+    let shell_foreground = terminal_tab::shell_has_foreground(terminal);
+    with_marks(terminal, |pane| {
+        if shell_foreground {
+            sample_offset(terminal, pane);
+        }
+        let (_, cursor_row) = terminal.cursor_position();
+        terminal
+            .vadjustment()
+            .and_then(|adjustment| calibrate(terminal, &adjustment, cursor_row, pane.offset))
+            .unwrap_or(pane.offset)
+    })
 }
 
 /// Update the scroll offset estimate. Call only while the shell owns the
@@ -559,8 +574,7 @@ fn calibrate(
         return None;
     }
     let is_top = |top: i64| {
-        let (text, _) =
-            terminal.text_range_format(Format::Text, top, 0, top + rows - 1, columns);
+        let (text, _) = terminal.text_range_format(Format::Text, top, 0, top + rows - 1, columns);
         text.is_some_and(|text| text.trim_end() == shown)
     };
     // The cursor is on screen, so the top row is at most a screen above it.
@@ -585,7 +599,9 @@ fn reanchor(terminal: &Terminal, pane: &mut PaneMarks) {
     let (_, cursor_row) = terminal.cursor_position();
     let top = pane.offset;
     let columns = terminal.column_count();
-    let rows: Vec<String> = (top..=cursor_row).map(|row| row_text(terminal, row)).collect();
+    let rows: Vec<String> = (top..=cursor_row)
+        .map(|row| row_text(terminal, row))
+        .collect();
     pane.marks = reanchor_rows(&pane.marks, &rows, top, columns);
 }
 
@@ -625,7 +641,8 @@ fn same_line(text: &str, columns: i64, mark: &Mark) -> bool {
 
 fn row_text(terminal: &Terminal, row: i64) -> String {
     let (text, _) = terminal.text_range_format(Format::Text, row, 0, row, terminal.column_count());
-    text.map(|text| text.trim_end().to_string()).unwrap_or_default()
+    text.map(|text| text.trim_end().to_string())
+        .unwrap_or_default()
 }
 
 /// Where to scroll: `tops` are the marks' rows in scroll units (ascending),
@@ -703,11 +720,17 @@ mod tests {
         let (command, output) = split_command("$ make\nerror: oops\n\n", EXPLAIN_MAX_CHARS);
         assert_eq!(command, "$ make");
         assert_eq!(output, "error: oops");
-        assert_eq!(split_command("$ true", 10), ("$ true".to_string(), String::new()));
+        assert_eq!(
+            split_command("$ true", 10),
+            ("$ true".to_string(), String::new())
+        );
         let long = format!("$ seq\n{}", "x".repeat(EXPLAIN_MAX_CHARS + 10));
         let (_, output) = split_command(&long, EXPLAIN_MAX_CHARS);
         assert!(output.starts_with("[…earlier output cut…]\n"));
-        assert_eq!(output.chars().filter(|&c| c == 'x').count(), EXPLAIN_MAX_CHARS);
+        assert_eq!(
+            output.chars().filter(|&c| c == 'x').count(),
+            EXPLAIN_MAX_CHARS
+        );
     }
 
     #[test]

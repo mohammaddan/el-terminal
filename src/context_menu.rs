@@ -3,11 +3,15 @@ use gtk4::{gio, PopoverMenu};
 
 /// Right-click context menu for a terminal pane.
 /// `on_open` gets where the click was, in the terminal's coordinates.
-pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn(f64, f64) + 'static) {
+pub fn attach_context_menu(
+    terminal: &impl IsA<gtk4::Widget>,
+    on_open: impl Fn(f64, f64) + 'static,
+) {
     let menu = gio::Menu::new();
     menu.append(Some("Copy"), Some("win.copy"));
     menu.append(Some("Paste"), Some("win.paste"));
     menu.append(Some("Select All"), Some("win.select-all"));
+    menu.append(Some("Copy Mode"), Some("win.copy-mode"));
     menu.append(Some("Find…"), Some("win.find"));
     menu.append(Some("Copy Command Output"), Some("win.copy-output-here"));
     menu.append(Some("Explain with Ask"), Some("win.explain-here"));
@@ -65,6 +69,7 @@ pub fn attach_context_menu(terminal: &impl IsA<gtk4::Widget>, on_open: impl Fn(f
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn install_window_actions(
     window: &gtk4::ApplicationWindow,
     on_copy: impl Fn() + 'static,

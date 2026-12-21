@@ -1,13 +1,16 @@
 use crate::ask::{self, AskPanel};
 use crate::chrome::{self, ChromeBackground};
 use crate::context_menu;
+use crate::copy_mode;
+use crate::find_all;
 use crate::launch;
 use crate::notify;
 use crate::palette;
+use crate::profiles;
 use crate::prompt_marks;
-use crate::quick_select;
 use crate::pty_bridge::FinishedCommand;
-use crate::search_bar::SearchBar;
+use crate::quick_select;
+use crate::search_bar::{self, SearchBar};
 use crate::session::{self, Node, Session, SplitDirection, TabLayout};
 use crate::settings::AppSettings;
 use crate::settings_ui;
@@ -118,7 +121,8 @@ impl Tab {
             *self.custom_title.borrow_mut() = Some(name.to_string());
             self.label.set_text(name);
         }
-        self.pill.set_tooltip_text(self.custom_title.borrow().as_deref());
+        self.pill
+            .set_tooltip_text(self.custom_title.borrow().as_deref());
     }
 }
 
@@ -153,6 +157,7 @@ struct AppState {
     left_alt_screens: Cell<bool>,
     search_bar: RefCell<Option<Rc<SearchBar>>>,
     palette: RefCell<Option<Rc<palette::Palette>>>,
+    find_all: RefCell<Option<Rc<find_all::FindAll>>>,
     /// Current keyboard shortcuts, matched before VTE sees a key press.
     bindings: RefCell<shortcuts::Bindings>,
     /// Held while this window is open, so other launches know it is running.
@@ -321,6 +326,7 @@ pub fn build_ui(app: &Application) {
         left_alt_screens: Cell::new(false),
         search_bar: RefCell::new(None),
         palette: RefCell::new(None),
+        find_all: RefCell::new(None),
         bindings: RefCell::new(shortcuts::Bindings::default()),
         _instance_lock: instance_lock,
         notification_ids: RefCell::new(HashMap::new()),
@@ -337,6 +343,17 @@ pub fn build_ui(app: &Application) {
     };
     terminal_overlay.add_overlay(search_bar.widget());
     *state.search_bar.borrow_mut() = Some(search_bar);
+
+    let find_everywhere = {
+        let weak = Rc::downgrade(&state);
+        find_all::FindAll::build(&state.window, move |terminal, jump| {
+            if let Some(state) = weak.upgrade() {
+                show_search_match(&state, terminal, jump);
+            }
+        })
+    };
+    terminal_overlay.add_overlay(find_everywhere.widget());
+    *state.find_all.borrow_mut() = Some(find_everywhere);
 
     let command_palette = palette::Palette::build(&state.window);
     terminal_overlay.add_overlay(command_palette.widget());
@@ -429,8 +446,10 @@ pub fn build_ui(app: &Application) {
 
     // Restore only in the first window, and not when the launch asked for a
     // specific command or folder.
-    let explicit_launch =
-        state.pending_command.borrow().is_some() || state.pending_cwd.borrow().is_some();
+    let launch_profile = launch_opts.profile.clone();
+    let explicit_launch = launch_profile.is_some()
+        || state.pending_command.borrow().is_some()
+        || state.pending_cwd.borrow().is_some();
     let saved = (state.settings.borrow().restore_session && only_window && !explicit_launch)
         .then(session::load)
         .flatten();
@@ -442,15 +461,37 @@ pub fn build_ui(app: &Application) {
         .and_then(|tab| tab.root.first_pane_output())
         .is_some_and(|name| session::load_output(name).is_some());
     let restored = saved.is_some_and(|saved| restore_session(&state, &saved));
-    if !restored {
+    if let Some(name) = launch_profile {
+        // A profile replaces the first tab, not --command / --dir.
+        state.pending_command.borrow_mut().take();
+        state.pending_cwd.borrow_mut().take();
+        let found = profiles::find(&state.settings.borrow().profiles, &name);
+        match found {
+            Some(index) => open_profile(&state, index),
+            None => {
+                add_tab(&state);
+                let name: String = name.chars().filter(|c| !c.is_control()).collect();
+                eprintln!("el-terminal: no profile named {name:?}");
+                if let Some(terminal) = active_terminal(&state) {
+                    terminal.feed(format!("\x1b[33mNo profile named “{name}”. See Settings → Profiles.\x1b[0m\r\n").as_bytes());
+                }
+            }
+        }
+    } else if !restored {
         add_tab(&state);
     }
     if only_window && !explicit_launch && state.settings.borrow().show_shortcuts {
         // Still in the same main loop turn as the spawn, so this is on screen
         // before anything the shell prints.
-        if let Some(pane) = state.tabs.borrow().first().and_then(|tab| tab.panes.first()) {
+        if let Some(pane) = state
+            .tabs
+            .borrow()
+            .first()
+            .and_then(|tab| tab.panes.first())
+        {
             if !first_pane_restored {
-                pane.terminal.feed(welcome::text(&state.settings.borrow().shortcuts).as_bytes());
+                pane.terminal
+                    .feed(welcome::text(&state.settings.borrow().shortcuts).as_bytes());
             }
         }
     }
@@ -461,14 +502,20 @@ pub fn build_ui(app: &Application) {
 fn on_command_finished(state: &Rc<AppState>, terminal: &Terminal, done: &FinishedCommand) {
     let (enabled, min_secs) = {
         let settings = state.settings.borrow();
-        (settings.notify_finished_commands, settings.notify_after_secs)
+        (
+            settings.notify_finished_commands,
+            settings.notify_after_secs,
+        )
     };
     if !enabled || done.duration < Duration::from_secs(u64::from(min_secs)) {
         return;
     }
-    raise_attention(state, terminal, |_| true, |tab_title| {
-        notify::finished_text(&done.name, done.duration, tab_title)
-    });
+    raise_attention(
+        state,
+        terminal,
+        |_| true,
+        |tab_title| notify::finished_text(&done.name, done.duration, tab_title),
+    );
 }
 
 /// A program rang the terminal bell.
@@ -765,11 +812,19 @@ fn layout_from_widget(
                     end: Box::new(layout_from_widget(&end, ratios, terminals, outputs)),
                 }
             }
-            (Some(only), None) | (None, Some(only)) => layout_from_widget(&only, ratios, terminals, outputs),
-            (None, None) => Node::Pane { cwd: None, output: None },
+            (Some(only), None) | (None, Some(only)) => {
+                layout_from_widget(&only, ratios, terminals, outputs)
+            }
+            (None, None) => Node::Pane {
+                cwd: None,
+                output: None,
+            },
         };
     }
-    Node::Pane { cwd: None, output: None }
+    Node::Pane {
+        cwd: None,
+        output: None,
+    }
 }
 
 fn apply_working_directory(dir: &str) {
@@ -1023,6 +1078,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Split Down"), Some("win.split-down"));
     menu.append(Some("Maximize Pane (on/off)"), Some("win.maximize-pane"));
     menu.append(Some("Find…"), Some("win.find"));
+    menu.append(Some("Find in All Tabs…"), Some("win.find-all"));
     menu.append(Some("Ask…"), Some("win.ask"));
     menu.append(Some("Explain Last Command"), Some("win.explain"));
     menu.append(Some("Command Palette…"), Some("win.palette"));
@@ -1046,7 +1102,9 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
             glib::idle_add_local_once(move || {
                 let focus = GtkWindowExt::focus(&state.window);
                 let in_title_bar = focus.is_none_or(|widget| {
-                    menu_btn.parent().is_some_and(|bar| widget.is_ancestor(&bar))
+                    menu_btn
+                        .parent()
+                        .is_some_and(|bar| widget.is_ancestor(&bar))
                 });
                 if in_title_bar {
                     if let Some(terminal) = active_terminal(&state) {
@@ -1101,7 +1159,11 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         #[strong]
         state,
         move |_, _| {
-            let name = state.tabs.borrow().get(state.active.get()).map(|t| t.name.clone());
+            let name = state
+                .tabs
+                .borrow()
+                .get(state.active.get())
+                .map(|t| t.name.clone());
             if let Some(name) = name {
                 rename_tab(&state, &name);
             }
@@ -1109,7 +1171,14 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     ));
     state.window.add_action(&rename_action);
 
-    let simple: [(&str, fn(&Rc<AppState>)); 4] = [
+    type Run = fn(&Rc<AppState>);
+    let simple: [(&str, Run); 6] = [
+        ("find-all", toggle_find_all),
+        ("copy-mode", |state| {
+            if let Some(terminal) = active_terminal(state) {
+                copy_mode::toggle(&terminal);
+            }
+        }),
         ("reopen-tab", reopen_tab),
         ("move-tab-left", |state| move_active_tab(state, -1)),
         ("move-tab-right", |state| move_active_tab(state, 1)),
@@ -1125,8 +1194,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         state.window.add_action(&action);
     }
 
-    let open_profile_action =
-        gio::SimpleAction::new("open-profile", Some(glib::VariantTy::UINT32));
+    let open_profile_action = gio::SimpleAction::new("open-profile", Some(glib::VariantTy::UINT32));
     open_profile_action.connect_activate(clone!(
         #[strong]
         state,
@@ -1162,7 +1230,10 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     ));
     state.window.add_action(&explain_here);
 
-    for (name, which) in [("copy-output", Which::Last), ("copy-output-here", Which::Clicked)] {
+    for (name, which) in [
+        ("copy-output", Which::Last),
+        ("copy-output-here", Which::Clicked),
+    ] {
         let action = gio::SimpleAction::new(name, None);
         action.connect_activate(clone!(
             #[strong]
@@ -1384,9 +1455,17 @@ fn install_shortcuts(state: &Rc<AppState>) {
         #[strong]
         state,
         move |_, key, code, mods| {
-            if let Some(action) = state.bindings.borrow().matching(key, code, mods) {
-                WidgetExt::activate_action(&state.window, &format!("win.{action}"), None).ok();
-                return glib::Propagation::Stop;
+            let target = state.bindings.borrow().target(key, code, mods);
+            match target {
+                Some(shortcuts::Target::Action(action)) => {
+                    WidgetExt::activate_action(&state.window, &format!("win.{action}"), None).ok();
+                    return glib::Propagation::Stop;
+                }
+                Some(shortcuts::Target::Profile(index)) => {
+                    open_profile(&state, index);
+                    return glib::Propagation::Stop;
+                }
+                None => {}
             }
 
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
@@ -1436,9 +1515,17 @@ fn install_shortcuts(state: &Rc<AppState>) {
 /// Load the shortcuts from settings: the matcher above, plus application
 /// accelerators so menus and the palette show the same keys.
 fn apply_shortcuts(state: &AppState) {
-    let overrides = state.settings.borrow().shortcuts.clone();
+    let (overrides, profiles) = {
+        let settings = state.settings.borrow();
+        let profiles: Vec<String> = settings
+            .profiles
+            .iter()
+            .map(|p| p.shortcut.clone())
+            .collect();
+        (settings.shortcuts.clone(), profiles)
+    };
     let display = gtk4::prelude::WidgetExt::display(&state.window);
-    *state.bindings.borrow_mut() = shortcuts::Bindings::new(Some(&display), &overrides);
+    *state.bindings.borrow_mut() = shortcuts::Bindings::new(Some(&display), &overrides, &profiles);
     if let Some(app) = state.window.application() {
         shortcuts::apply_accels(&app, &overrides);
     }
@@ -1471,6 +1558,46 @@ fn open_settings(state: &Rc<AppState>) {
     );
 }
 
+/// Open Find in All Tabs over every pane's text.
+fn toggle_find_all(state: &Rc<AppState>) {
+    let panes: Vec<(String, Terminal)> = state
+        .tabs
+        .borrow()
+        .iter()
+        .flat_map(|tab| {
+            let title = tab.label.text().to_string();
+            tab.panes
+                .iter()
+                .map(move |p| (title.clone(), p.terminal.clone()))
+        })
+        .collect();
+    if let Some(find) = state.find_all.borrow().as_ref() {
+        find.toggle(panes);
+    }
+}
+
+/// Show `terminal`'s pane with the search bar on a match of `query`.
+fn show_search_match(state: &Rc<AppState>, terminal: &Terminal, jump: search_bar::Jump) {
+    let tab = state
+        .tabs
+        .borrow()
+        .iter()
+        .find(|tab| tab.panes.iter().any(|p| p.terminal == *terminal))
+        .map(|tab| (tab.name.clone(), hidden_in(terminal, &tab.root)));
+    let Some((tab_name, hidden)) = tab else {
+        return;
+    };
+    if hidden {
+        unmaximize_by_name(state, &tab_name);
+    }
+    select_tab_by_name(state, &tab_name);
+    focus_pane_terminal(state, terminal);
+    terminal.grab_focus();
+    if let Some(bar) = state.search_bar.borrow().clone() {
+        bar.show_match(jump);
+    }
+}
+
 fn open_search(state: &AppState) {
     if let Some(bar) = state.search_bar.borrow().as_ref() {
         bar.open();
@@ -1487,7 +1614,7 @@ fn apply_theme_style(state: &AppState) {
     let settings = state.settings.borrow();
     state
         .style_provider
-        .load_from_data(&settings.style.to_css());
+        .load_from_string(&settings.style.to_css());
     state.chrome.apply_style(
         settings.style.window_radius,
         settings.style.chrome_fill,
@@ -1540,63 +1667,86 @@ fn add_tab(state: &Rc<AppState>) {
 
 /// List the launch profiles in the command palette and the menu.
 fn show_profiles(state: &AppState) {
-    let names: Vec<String> = {
+    let profiles: Vec<(String, String)> = {
         let settings = state.settings.borrow();
-        settings.profiles.iter().map(|p| p.name.clone()).collect()
+        settings
+            .profiles
+            .iter()
+            .map(|p| (p.name.clone(), p.shortcut.clone()))
+            .collect()
     };
     if let Some(palette) = state.palette.borrow().as_ref() {
-        palette.set_profiles(&names);
+        palette.set_profiles(&profiles);
     }
     state.profiles_menu.remove_all();
-    if names.is_empty() {
+    if profiles.is_empty() {
         return;
     }
     let list = gio::Menu::new();
-    for (index, name) in names.iter().enumerate() {
+    for (index, (name, shortcut)) in profiles.iter().enumerate() {
         // An underscore would mark the next letter as a mnemonic.
         let item = gio::MenuItem::new(Some(&name.replace('_', "__")), None);
-        item.set_action_and_target_value(Some("win.open-profile"), Some(&(index as u32).to_variant()));
+        item.set_action_and_target_value(
+            Some("win.open-profile"),
+            Some(&(index as u32).to_variant()),
+        );
+        if !shortcut.is_empty() {
+            item.set_attribute_value("accel", Some(&shortcut.to_variant()));
+        }
         list.append_item(&item);
     }
-    state.profiles_menu.append_submenu(Some("Open Profile"), &list);
+    state
+        .profiles_menu
+        .append_submenu(Some("Open Profile"), &list);
 }
 
-/// Open a launch profile: a tab with its name, in its folder, with its
-/// command typed at the prompt.
+/// Open a launch profile: a tab with its name and panes, each in its folder
+/// with its command typed at the prompt.
 fn open_profile(state: &Rc<AppState>, index: usize) {
     let Some(profile) = state.settings.borrow().profiles.get(index).cloned() else {
         return;
     };
-    let directory = profile.directory();
-    let missing = directory.as_ref().filter(|dir| !dir.is_dir());
+    let starts = profile.pane_starts();
+    let cwds = starts
+        .iter()
+        .map(|start| {
+            let dir = start.directory.as_ref().filter(|dir| dir.is_dir())?;
+            dir.to_str().map(str::to_string)
+        })
+        .collect();
     let layout = TabLayout {
         focused_pane: 0,
-        root: Node::Pane {
-            cwd: directory
-                .as_ref()
-                .filter(|dir| dir.is_dir())
-                .and_then(|dir| dir.to_str())
-                .map(str::to_string),
-            output: None,
-        },
+        root: profile.layout(cwds),
         title: Some(profile.name.clone()),
     };
     add_tab_with(state, Some(&layout));
-    let Some(terminal) = active_terminal(state) else {
-        return;
-    };
-    match missing {
-        // Its command was meant for that folder: don't run it elsewhere.
-        Some(dir) => {
-            let dir: String = dir.display().to_string().chars().filter(|c| !c.is_control()).collect();
-            let note = if profile.command.is_empty() {
-                ""
-            } else {
-                " Its command was not run."
-            };
-            terminal.feed(format!("\x1b[33mFolder not found: {dir}.{note}\x1b[0m\r\n").as_bytes());
+    // Panes are listed in layout order, like the profile's.
+    let terminals: Vec<Terminal> = state
+        .tabs
+        .borrow()
+        .get(state.active.get())
+        .map(|tab| tab.panes.iter().map(|p| p.terminal.clone()).collect())
+        .unwrap_or_default();
+    for (terminal, start) in terminals.iter().zip(&starts) {
+        match start.directory.as_ref().filter(|dir| !dir.is_dir()) {
+            // Its command was meant for that folder: don't run it elsewhere.
+            Some(dir) => {
+                let dir: String = dir
+                    .display()
+                    .to_string()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                let note = if start.command.is_empty() {
+                    ""
+                } else {
+                    " Its command was not run."
+                };
+                terminal
+                    .feed(format!("\x1b[33mFolder not found: {dir}.{note}\x1b[0m\r\n").as_bytes());
+            }
+            None => terminal_tab::run_at_prompt(terminal, &start.command),
         }
-        None => terminal_tab::run_at_prompt(&terminal, &profile.command),
     }
 }
 
@@ -1634,7 +1784,9 @@ fn move_tab(state: &AppState, from: usize, to: usize) {
     let active = state.active.get();
     state.active.set(index_after_move(active, from, to));
     let before = to.checked_sub(1).map(|i| tabs[i].pill.clone());
-    state.tab_strip.reorder_child_after(&tabs[to].pill, before.as_ref());
+    state
+        .tab_strip
+        .reorder_child_after(&tabs[to].pill, before.as_ref());
 }
 
 /// Where the item at `index` ends up when `from` is moved to `to`.
@@ -1675,17 +1827,18 @@ fn install_tab_drag(state: &Rc<AppState>) {
             let on_button = picked.as_ref().is_some_and(|w| {
                 w.is::<gtk4::Button>() || w.ancestor(gtk4::Button::static_type()).is_some()
             });
-            *dragged.borrow_mut() = state
-                .tabs
-                .borrow()
-                .iter()
-                .map(|tab| tab.pill.clone())
-                .find(|pill| {
-                    !on_button
-                        && picked
-                            .as_ref()
-                            .is_some_and(|w| w == pill.upcast_ref::<Widget>() || w.is_ancestor(pill))
-                });
+            *dragged.borrow_mut() =
+                state
+                    .tabs
+                    .borrow()
+                    .iter()
+                    .map(|tab| tab.pill.clone())
+                    .find(|pill| {
+                        !on_button
+                            && picked.as_ref().is_some_and(|w| {
+                                w == pill.upcast_ref::<Widget>() || w.is_ancestor(pill)
+                            })
+                    });
         }
     ));
     drag.connect_drag_update(clone!(
@@ -1838,7 +1991,10 @@ fn unmaximize(tab: &Tab) -> bool {
 fn collect_ratios(widget: &Widget, ratios: &mut Vec<(Paned, f64)>) {
     if let Some(paned) = widget.downcast_ref::<Paned>() {
         ratios.push((paned.clone(), paned_ratio(paned)));
-        for child in [paned.start_child(), paned.end_child()].into_iter().flatten() {
+        for child in [paned.start_child(), paned.end_child()]
+            .into_iter()
+            .flatten()
+        {
             collect_ratios(&child, ratios);
         }
     }
@@ -1959,7 +2115,12 @@ fn add_tab_with(state: &Rc<AppState>, layout: Option<&TabLayout>) {
 }
 
 /// One new shell in `tab_name`, registered in `panes`.
-fn build_pane(state: &Rc<AppState>, tab_name: &str, opts: SpawnOpts, panes: &mut Vec<Pane>) -> Widget {
+fn build_pane(
+    state: &Rc<AppState>,
+    tab_name: &str,
+    opts: SpawnOpts,
+    panes: &mut Vec<Pane>,
+) -> Widget {
     let pane_id = next_id(state);
     let (terminal, node) = terminal_tab::create_terminal_with(&state.settings.borrow(), opts);
     wire_pane(state, tab_name, pane_id, &terminal);
@@ -1971,7 +2132,12 @@ fn build_pane(state: &Rc<AppState>, tab_name: &str, opts: SpawnOpts, panes: &mut
 }
 
 /// Recreate a saved split tree, starting each shell in its saved folder.
-fn build_layout(state: &Rc<AppState>, tab_name: &str, node: &Node, panes: &mut Vec<Pane>) -> Widget {
+fn build_layout(
+    state: &Rc<AppState>,
+    tab_name: &str,
+    node: &Node,
+    panes: &mut Vec<Pane>,
+) -> Widget {
     match node {
         Node::Pane { cwd, output } => {
             let opts = SpawnOpts {
@@ -1981,7 +2147,10 @@ fn build_layout(state: &Rc<AppState>, tab_name: &str, node: &Node, panes: &mut V
             let node = build_pane(state, tab_name, opts, panes);
             // Same main loop turn as the spawn, so it lands above the shell's
             // first prompt.
-            if let (Some(text), Some(pane)) = (output.as_deref().and_then(session::load_output), panes.last()) {
+            if let (Some(text), Some(pane)) = (
+                output.as_deref().and_then(session::load_output),
+                panes.last(),
+            ) {
                 terminal_tab::show_restored_output(&pane.terminal, &text);
             }
             node
@@ -2230,9 +2399,8 @@ fn wire_broadcast(state: &Rc<AppState>, terminal: &Terminal) {
         if BROADCASTING.get() {
             return;
         }
-        let typing = TYPING_IN.with(|t| {
-            t.borrow().as_ref().and_then(|w| w.upgrade()).as_ref() == Some(terminal)
-        });
+        let typing = TYPING_IN
+            .with(|t| t.borrow().as_ref().and_then(|w| w.upgrade()).as_ref() == Some(terminal));
         if !is_user_input(text, typing) {
             return;
         }
@@ -2446,7 +2614,7 @@ fn focus_pane_in_direction(state: &Rc<AppState>, dir: PaneDir) {
             PaneDir::Up | PaneDir::Down => (dy.abs(), dx.abs()),
         };
         let score = primary + 2.0 * ortho;
-        if best.as_ref().map_or(true, |(s, _)| score < *s) {
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
             best = Some((score, pane.terminal.clone()));
         }
     }
@@ -2624,7 +2792,11 @@ fn close_pane_by_id(state: &Rc<AppState>, tab_name: &str, pane_id: u32) {
     // Closing a hidden pane (its shell ended) leaves the other one maximized.
     let stays_maximized = unmaximize_by_name(state, tab_name).filter(|id| *id != pane_id);
     // A pane in a background tab must not bring that tab to the front.
-    let active_name = state.tabs.borrow().get(state.active.get()).map(|t| t.name.clone());
+    let active_name = state
+        .tabs
+        .borrow()
+        .get(state.active.get())
+        .map(|t| t.name.clone());
     let is_active = active_name.as_deref() == Some(tab_name);
 
     let terminal = {
@@ -2738,7 +2910,11 @@ fn close_tab_by_name(state: &Rc<AppState>, name: &str) {
     let Some(index) = index else {
         return;
     };
-    let layout = state.tabs.borrow().get(index).map(|tab| tab_layout(tab, &mut None));
+    let layout = state
+        .tabs
+        .borrow()
+        .get(index)
+        .map(|tab| tab_layout(tab, &mut None));
     if let Some(layout) = layout {
         remember_closed(state, index, layout);
     }
@@ -2767,7 +2943,11 @@ fn close_tab_by_name(state: &Rc<AppState>, name: &str) {
     }
     if active != index {
         update_tabs_visibility(state);
-        let name = state.tabs.borrow().get(state.active.get()).map(|t| t.name.clone());
+        let name = state
+            .tabs
+            .borrow()
+            .get(state.active.get())
+            .map(|t| t.name.clone());
         if let Some(name) = name {
             select_tab_by_name(state, &name);
         }
@@ -2889,9 +3069,15 @@ mod tests {
     #[test]
     fn the_active_tab_is_followed_when_tabs_move() {
         // [a b c d], move 0 to 2 → [b c a d]
-        assert_eq!([0, 1, 2, 3].map(|i| index_after_move(i, 0, 2)), [2, 0, 1, 3]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| index_after_move(i, 0, 2)),
+            [2, 0, 1, 3]
+        );
         // move 3 to 1 → [a d b c]
-        assert_eq!([0, 1, 2, 3].map(|i| index_after_move(i, 3, 1)), [0, 2, 3, 1]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| index_after_move(i, 3, 1)),
+            [0, 2, 3, 1]
+        );
     }
 
     #[test]

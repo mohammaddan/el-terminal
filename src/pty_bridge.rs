@@ -378,6 +378,7 @@ pub fn spawn(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bridge(
     shell_master: OwnedFd,
     vte_slave: OwnedFd,
@@ -419,7 +420,11 @@ fn run_bridge(
         let mut fds = [
             libc::pollfd {
                 // poll() ignores negative fds, which stops HUP busy-looping.
-                fd: if shell_done { -1 } else { shell_master.as_raw_fd() },
+                fd: if shell_done {
+                    -1
+                } else {
+                    shell_master.as_raw_fd()
+                },
                 events: libc::POLLIN
                     | if to_shell.is_empty() {
                         0
@@ -508,9 +513,13 @@ fn run_bridge(
                     gap.input_started();
                     // Enter or Ctrl+D may end the shell; its folder can't be
                     // read after that.
-                    if scratch[..n].iter().any(|b| matches!(b, b'\r' | b'\n' | 0x04)) {
+                    if scratch[..n]
+                        .iter()
+                        .any(|b| matches!(b, b'\r' | b'\n' | 0x04))
+                    {
                         line.entered.store(true, Ordering::Relaxed);
-                        if let (Some(cwd), Ok(mut slot)) = (process_cwd(shell_pid), last_cwd.lock()) {
+                        if let (Some(cwd), Ok(mut slot)) = (process_cwd(shell_pid), last_cwd.lock())
+                        {
                             *slot = Some(cwd);
                         }
                     }
@@ -522,15 +531,11 @@ fn run_bridge(
             }
         }
 
-        if fds[1].revents & libc::POLLOUT != 0 {
-            if !drain(&mut to_vte, vte_slave.as_raw_fd()) {
-                break;
-            }
+        if fds[1].revents & libc::POLLOUT != 0 && !drain(&mut to_vte, vte_slave.as_raw_fd()) {
+            break;
         }
-        if fds[0].revents & libc::POLLOUT != 0 {
-            if !drain(&mut to_shell, shell_master.as_raw_fd()) {
-                shell_done = true;
-            }
+        if fds[0].revents & libc::POLLOUT != 0 && !drain(&mut to_shell, shell_master.as_raw_fd()) {
+            shell_done = true;
         }
         if shell_done {
             // Nothing can reach the shell any more.
@@ -544,9 +549,12 @@ fn run_bridge(
                 !line_editor || in_line_editor(shell_master.as_raw_fd()),
                 Ordering::Relaxed,
             );
-            if let Some(done) =
-                commands.update(foreground, Instant::now(), describe_process, process_stopped)
-            {
+            if let Some(done) = commands.update(
+                foreground,
+                Instant::now(),
+                describe_process,
+                process_stopped,
+            ) {
                 on_event(BridgeEvent::CommandFinished(done));
             }
         }
@@ -806,7 +814,10 @@ mod tests {
         assert_eq!(t.update(200, start, make, running), None);
         // Next job of `a; b`: still the same command, timed from the first.
         let b = |_| ("b".to_string(), None);
-        assert_eq!(t.update(201, start + Duration::from_secs(5), b, running), None);
+        assert_eq!(
+            t.update(201, start + Duration::from_secs(5), b, running),
+            None
+        );
         let done = t.update(100, start + Duration::from_secs(12), make, running);
         assert_eq!(
             done,
@@ -815,7 +826,10 @@ mod tests {
                 duration: Duration::from_secs(12),
             })
         );
-        assert_eq!(t.update(100, start + Duration::from_secs(13), make, running), None);
+        assert_eq!(
+            t.update(100, start + Duration::from_secs(13), make, running),
+            None
+        );
     }
 
     #[test]
@@ -823,9 +837,19 @@ mod tests {
         let noticed = Instant::now() + Duration::from_secs(10);
         let mut t = CommandTracker::new(100);
         // First seen 0.2 s after it started (between two polls).
-        t.update(200, noticed, |_| ("sleep 1".into(), Some(Duration::from_millis(200))), |_| false);
+        t.update(
+            200,
+            noticed,
+            |_| ("sleep 1".into(), Some(Duration::from_millis(200))),
+            |_| false,
+        );
         let done = t
-            .update(100, noticed + Duration::from_millis(800), |_| ("".into(), None), |_| false)
+            .update(
+                100,
+                noticed + Duration::from_millis(800),
+                |_| ("".into(), None),
+                |_| false,
+            )
             .unwrap();
         assert_eq!(done.duration, Duration::from_secs(1));
     }
@@ -838,7 +862,10 @@ mod tests {
         assert_eq!(t.update(-1, start, vim, |_| false), None);
         t.update(300, start, vim, |_| false);
         // Ctrl+Z: the shell is back in front but vim is only stopped.
-        assert_eq!(t.update(100, start + Duration::from_secs(60), vim, |_| true), None);
+        assert_eq!(
+            t.update(100, start + Duration::from_secs(60), vim, |_| true),
+            None
+        );
     }
 
     #[test]
@@ -888,17 +915,36 @@ mod tests {
         let foreground = Arc::new(AtomicBool::new(false));
         let flag = foreground.clone();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, pid, &flag, &AtomicUsize::new(1), &AtomicBool::new(false), &Mutex::new(None), &LineState::default(), true, move |event| {
-                let _ = tx.send(event);
-            });
+            run_bridge(
+                shell_master,
+                vte_slave,
+                vte_master,
+                wake_r,
+                pid,
+                &flag,
+                &AtomicUsize::new(1),
+                &AtomicBool::new(false),
+                &Mutex::new(None),
+                &LineState::default(),
+                true,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            );
         });
 
         // Let bash start, then "type" a command like VTE would.
         thread::sleep(Duration::from_millis(300));
-        assert!(foreground.load(Ordering::Relaxed), "shell should own the terminal at its prompt");
+        assert!(
+            foreground.load(Ordering::Relaxed),
+            "shell should own the terminal at its prompt"
+        );
         write_all_fd(keyboard.as_raw_fd(), b"sleep 0.4\n").unwrap();
         thread::sleep(Duration::from_millis(250));
-        assert!(!foreground.load(Ordering::Relaxed), "sleep should own the terminal");
+        assert!(
+            !foreground.load(Ordering::Relaxed),
+            "sleep should own the terminal"
+        );
 
         let event = rx
             .recv_timeout(Duration::from_secs(5))
@@ -906,8 +952,16 @@ mod tests {
         match event {
             BridgeEvent::CommandFinished(done) => {
                 assert_eq!(done.name, "sleep 0.4");
-                assert!(done.duration >= Duration::from_millis(300), "{:?}", done.duration);
-                assert!(done.duration < Duration::from_secs(3), "{:?}", done.duration);
+                assert!(
+                    done.duration >= Duration::from_millis(300),
+                    "{:?}",
+                    done.duration
+                );
+                assert!(
+                    done.duration < Duration::from_secs(3),
+                    "{:?}",
+                    done.duration
+                );
             }
             other => panic!("unexpected event {other:?}"),
         }
@@ -951,7 +1005,20 @@ mod tests {
         let (wake_r, wake_w) = os_pipe().unwrap();
         set_nonblock(wake_r.as_raw_fd()).unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), &AtomicBool::new(false), &Mutex::new(None), &LineState::default(), true, |_| {});
+            run_bridge(
+                shell_master,
+                vte_slave,
+                vte_master,
+                wake_r,
+                -1,
+                &AtomicBool::new(false),
+                &AtomicUsize::new(1),
+                &AtomicBool::new(false),
+                &Mutex::new(None),
+                &LineState::default(),
+                true,
+                |_| {},
+            );
         });
         let handle = BridgeHandle {
             wake: Arc::new(wake_w),
@@ -998,12 +1065,26 @@ mod tests {
 
         let (shell_master, shell_slave) = open_pty_pair().unwrap();
         set_nonblock(shell_master.as_raw_fd()).unwrap();
-        let mut child = spawn_child("/bin/sh", None, Some("printf last-words"), shell_slave).unwrap();
+        let mut child =
+            spawn_child("/bin/sh", None, Some("printf last-words"), shell_slave).unwrap();
         child.wait().unwrap();
 
         let (wake_r, _wake_w) = os_pipe().unwrap();
         let bridge = thread::spawn(move || {
-            run_bridge(shell_master, vte_slave, vte_master, wake_r, -1, &AtomicBool::new(false), &AtomicUsize::new(1), &AtomicBool::new(false), &Mutex::new(None), &LineState::default(), true, |_| {});
+            run_bridge(
+                shell_master,
+                vte_slave,
+                vte_master,
+                wake_r,
+                -1,
+                &AtomicBool::new(false),
+                &AtomicUsize::new(1),
+                &AtomicBool::new(false),
+                &Mutex::new(None),
+                &LineState::default(),
+                true,
+                |_| {},
+            );
         });
         bridge.join().unwrap();
 

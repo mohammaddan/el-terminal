@@ -6,7 +6,9 @@ use crate::settings::ThemeStyle;
 use gtk4::gdk::RGBA;
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, ColorDialog, ColorDialogButton, Grid, Label, Orientation, Widget};
+use gtk4::{
+    Align, Box as GtkBox, Button, ColorDialog, ColorDialogButton, Grid, Label, Orientation, Widget,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -25,7 +27,9 @@ pub enum Field {
     WindowBg,
 }
 
-const ANSI_NAMES: [&str; 8] = ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"];
+const ANSI_NAMES: [&str; 8] = [
+    "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
+];
 
 impl Field {
     /// Colors with an opacity of their own.
@@ -324,12 +328,19 @@ mod tests {
 
     #[test]
     fn window_background_carries_the_panels_along() {
-        let mut style = ThemeStyle::default();
-        style.fg_primary = "#ffffff".into();
+        let mut style = ThemeStyle {
+            fg_primary: "#ffffff".into(),
+            ..ThemeStyle::default()
+        };
         Field::WindowBg.write(&mut style, &RGBA::new(1.0, 0.0, 0.0, 0.9));
         assert_eq!(style.bg_glass, "alpha(#ff0000, 0.85)");
-        assert_eq!(style.ask_panel_bg, "alpha(mix(#ff0000, #ffffff, 0.03), 0.96)");
-        assert!(style.to_css().contains("@define-color bg_tab alpha(mix(#ff0000, #ffffff, 0.12), 0.85);"));
+        assert_eq!(
+            style.ask_panel_bg,
+            "alpha(mix(#ff0000, #ffffff, 0.03), 0.96)"
+        );
+        assert!(style
+            .to_css()
+            .contains("@define-color bg_tab alpha(mix(#ff0000, #ffffff, 0.12), 0.85);"));
     }
 
     #[test]

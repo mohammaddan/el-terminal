@@ -18,6 +18,11 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
 
       - name: Install system dependencies
         run: |
@@ -41,6 +46,9 @@ jobs:
 
       - name: Build
         run: cargo build --locked
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       # Under a virtual display, so the GTK tests (closing panes frees
       # terminals and ends their shells) run too instead of skipping.

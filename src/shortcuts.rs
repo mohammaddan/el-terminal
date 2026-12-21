@@ -15,8 +15,16 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("close-tab", "Close tab", &[]),
     ("reopen-tab", "Reopen closed tab", &["<Control><Shift>z"]),
     ("rename-tab", "Rename tab", &[]),
-    ("prev-tab", "Previous tab", &["<Control>Page_Up", "<Control>KP_Page_Up"]),
-    ("next-tab", "Next tab", &["<Control>Page_Down", "<Control>KP_Page_Down"]),
+    (
+        "prev-tab",
+        "Previous tab",
+        &["<Control>Page_Up", "<Control>KP_Page_Up"],
+    ),
+    (
+        "next-tab",
+        "Next tab",
+        &["<Control>Page_Down", "<Control>KP_Page_Down"],
+    ),
     (
         "move-tab-left",
         "Move tab left",
@@ -31,17 +39,39 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("split-down", "Split down", &["<Control><Shift>d"]),
     ("close-pane", "Close pane", &["<Control><Shift>w"]),
     ("maximize-pane", "Maximize pane", &["<Control><Shift>m"]),
-    ("focus-pane-left", "Focus pane left", &["<Alt>Left", "<Alt>KP_Left"]),
-    ("focus-pane-right", "Focus pane right", &["<Alt>Right", "<Alt>KP_Right"]),
+    (
+        "focus-pane-left",
+        "Focus pane left",
+        &["<Alt>Left", "<Alt>KP_Left"],
+    ),
+    (
+        "focus-pane-right",
+        "Focus pane right",
+        &["<Alt>Right", "<Alt>KP_Right"],
+    ),
     ("focus-pane-up", "Focus pane up", &["<Alt>Up", "<Alt>KP_Up"]),
-    ("focus-pane-down", "Focus pane down", &["<Alt>Down", "<Alt>KP_Down"]),
-    ("broadcast", "Broadcast input to panes", &["<Control><Shift>b"]),
+    (
+        "focus-pane-down",
+        "Focus pane down",
+        &["<Alt>Down", "<Alt>KP_Down"],
+    ),
+    (
+        "broadcast",
+        "Broadcast input to panes",
+        &["<Control><Shift>b"],
+    ),
     ("copy", "Copy", &["<Control><Shift>c"]),
     ("paste", "Paste", &["<Control><Shift>v"]),
     ("select-all", "Select all", &["<Control><Shift>a"]),
     ("copy-output", "Copy last command's output", &[]),
     ("quick-select", "Quick select", &["<Control><Shift>space"]),
+    (
+        "copy-mode",
+        "Copy mode (select with the keyboard)",
+        &["<Control><Shift>x"],
+    ),
     ("find", "Find in scrollback", &["<Control><Shift>f"]),
+    ("find-all", "Find in all tabs", &["<Control><Shift>h"]),
     ("ask", "Ask", &["<Control><Shift>slash"]),
     ("explain", "Explain last command", &["<Control><Shift>e"]),
     ("palette", "Command palette", &["<Control><Shift>p"]),
@@ -145,7 +175,9 @@ pub fn normalize(overrides: &mut BTreeMap<String, Vec<String>>) {
 /// Shift+letter) always reaches the shell.
 pub fn is_usable(accel: &str) -> bool {
     parse(accel).is_some_and(|(_, mods)| {
-        mods.intersects(ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK)
+        mods.intersects(
+            ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK,
+        )
     })
 }
 
@@ -223,8 +255,16 @@ pub struct Bindings {
     entries: Vec<Binding>,
 }
 
+/// What a key press does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Action(&'static str),
+    /// Open the launch profile at this index.
+    Profile(usize),
+}
+
 struct Binding {
-    action: &'static str,
+    target: Target,
     key: Key,
     mods: ModifierType,
     /// Hardware keys that type `key` on the current layout, so Ctrl+Shift+/
@@ -233,36 +273,58 @@ struct Binding {
 }
 
 impl Bindings {
-    pub fn new(display: Option<&Display>, overrides: &BTreeMap<String, Vec<String>>) -> Self {
-        let mut entries = Vec::new();
-        for (action, _, _) in ACTIONS {
-            for accel in accels_for(action, overrides) {
-                let Some((key, mods)) = parse(&accel) else {
-                    continue;
-                };
+    /// Window actions first, so a key that is both opens the action.
+    /// `profiles` holds each launch profile's shortcut (empty for none).
+    pub fn new(
+        display: Option<&Display>,
+        overrides: &BTreeMap<String, Vec<String>>,
+        profiles: &[String],
+    ) -> Self {
+        let actions = ACTIONS.iter().flat_map(|(action, _, _)| {
+            accels_for(action, overrides)
+                .into_iter()
+                .map(move |accel| (Target::Action(action), accel))
+        });
+        let profiles = profiles
+            .iter()
+            .enumerate()
+            .map(|(index, accel)| (Target::Profile(index), accel.clone()));
+        let entries = actions
+            .chain(profiles)
+            .filter_map(|(target, accel)| {
+                let (key, mods) = parse(&accel)?;
                 let keycodes = display
                     .and_then(|d| d.map_keyval(key))
                     .map(|keys| keys.iter().map(|k| k.keycode()).collect())
                     .unwrap_or_default();
-                entries.push(Binding {
-                    action,
+                Some(Binding {
+                    target,
                     key,
                     mods: significant(mods),
                     keycodes,
-                });
-            }
-        }
+                })
+            })
+            .collect();
         Self { entries }
     }
 
     /// The action bound to this key press, if any.
+    #[cfg(test)]
     pub fn matching(&self, key: Key, keycode: u32, mods: ModifierType) -> Option<&'static str> {
+        match self.target(key, keycode, mods)? {
+            Target::Action(action) => Some(action),
+            Target::Profile(_) => None,
+        }
+    }
+
+    /// The action or profile bound to this key press, if any.
+    pub fn target(&self, key: Key, keycode: u32, mods: ModifierType) -> Option<Target> {
         let mods = significant(mods);
         let key = key.to_lower();
         self.entries
             .iter()
             .find(|b| b.mods == mods && (b.key == key || b.keycodes.contains(&keycode)))
-            .map(|b| b.action)
+            .map(|b| b.target)
     }
 }
 
@@ -369,7 +431,7 @@ mod tests {
         let custom = overrides(&[("new-tab", &["<Control><Shift>m"])]);
         assert!(accels_for("maximize-pane", &custom).is_empty());
         assert_eq!(defaults_for("maximize-pane"), vec!["<Control><Shift>m"]);
-        let bindings = Bindings::new(None, &custom);
+        let bindings = Bindings::new(None, &custom, &[]);
         let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
         assert_eq!(bindings.matching(Key::M, 0, ctrl_shift), Some("new-tab"));
     }
@@ -401,8 +463,19 @@ mod tests {
     #[test]
     fn presses_match_by_key_and_modifiers() {
         let custom = overrides(&[("new-tab", &["<Control><Alt>n"])]);
-        let bindings = Bindings::new(None, &custom);
+        let profiles = [
+            "<Control><Alt>1".to_string(),
+            String::new(),
+            "<Control><Shift>f".into(),
+        ];
+        let bindings = Bindings::new(None, &custom, &profiles);
         let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        let ctrl_alt = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
+        assert_eq!(
+            bindings.target(Key::_1, 0, ctrl_alt),
+            Some(Target::Profile(0))
+        );
+        assert_eq!(bindings.matching(Key::_1, 0, ctrl_alt), None);
         // Shifted letters report upper case.
         assert_eq!(bindings.matching(Key::F, 0, ctrl_shift), Some("find"));
         // Caps Lock doesn't matter.
@@ -411,25 +484,42 @@ mod tests {
             Some("find")
         );
         assert_eq!(
-            bindings.matching(Key::n, 0, ModifierType::CONTROL_MASK | ModifierType::ALT_MASK),
+            bindings.matching(
+                Key::n,
+                0,
+                ModifierType::CONTROL_MASK | ModifierType::ALT_MASK
+            ),
             Some("new-tab")
         );
         // The old default is gone.
         assert_eq!(bindings.matching(Key::T, 0, ctrl_shift), None);
-        assert_eq!(bindings.matching(Key::f, 0, ModifierType::CONTROL_MASK), None);
+        assert_eq!(
+            bindings.matching(Key::f, 0, ModifierType::CONTROL_MASK),
+            None
+        );
     }
 
     #[test]
     fn accelerators_parse_and_print_the_same_way() {
         assert_eq!(
             parse("<Control><Shift>T"),
-            Some((Key::t, ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK))
+            Some((
+                Key::t,
+                ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
+            ))
         );
-        assert_eq!(parse("<Ctrl>Page_Up"), Some((Key::Page_Up, ModifierType::CONTROL_MASK)));
+        assert_eq!(
+            parse("<Ctrl>Page_Up"),
+            Some((Key::Page_Up, ModifierType::CONTROL_MASK))
+        );
         assert_eq!(parse("<Bogus>a"), None);
         assert_eq!(parse("<Control>"), None);
         assert_eq!(
-            name(Key::question, ModifierType::SHIFT_MASK | ModifierType::CONTROL_MASK).as_deref(),
+            name(
+                Key::question,
+                ModifierType::SHIFT_MASK | ModifierType::CONTROL_MASK
+            )
+            .as_deref(),
             Some("<Control><Shift>question")
         );
         assert!(same("<Shift><Control>t", "<Control><Shift>T"));
@@ -444,10 +534,22 @@ mod tests {
 
     #[test]
     fn zoom_and_prompt_jumps_are_reserved() {
-        for accel in ["<Control>equal", "<Control><Shift>plus", "<Control>minus", "<Control>0", "<Control><Shift>Up", "<Control><Shift>KP_Down"] {
+        for accel in [
+            "<Control>equal",
+            "<Control><Shift>plus",
+            "<Control>minus",
+            "<Control>0",
+            "<Control><Shift>Up",
+            "<Control><Shift>KP_Down",
+        ] {
             assert!(is_reserved(accel), "{accel}");
         }
-        for accel in ["<Control><Alt>equal", "<Control>Up", "<Control><Shift>t", "<Control><Shift>0"] {
+        for accel in [
+            "<Control><Alt>equal",
+            "<Control>Up",
+            "<Control><Shift>t",
+            "<Control><Shift>0",
+        ] {
             assert!(!is_reserved(accel), "{accel}");
         }
         for (_, _, defaults) in ACTIONS {
@@ -458,7 +560,10 @@ mod tests {
     #[test]
     fn conflicts_name_the_other_action() {
         let none = BTreeMap::new();
-        assert_eq!(conflict("new-tab", "<Control><Shift>f", &none), Some("find"));
+        assert_eq!(
+            conflict("new-tab", "<Control><Shift>f", &none),
+            Some("find")
+        );
         assert_eq!(conflict("find", "<Control><Shift>f", &none), None);
         assert_eq!(conflict("new-tab", "<Control><Alt>n", &none), None);
     }

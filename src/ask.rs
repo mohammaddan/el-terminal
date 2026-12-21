@@ -484,9 +484,10 @@ impl AskPanel {
         let history = panel.history.borrow().clone();
         thread::spawn(move || {
             let partial = tx.clone();
-            let result = llm::chat_streaming(&settings_c, &history, &prompt_owned, &context, |so_far| {
-                let _ = partial.send(AskEvent::Partial(so_far.to_string()));
-            });
+            let result =
+                llm::chat_streaming(&settings_c, &history, &prompt_owned, &context, |so_far| {
+                    let _ = partial.send(AskEvent::Partial(so_far.to_string()));
+                });
             let _ = tx.send(AskEvent::Done(result));
         });
 
@@ -575,7 +576,14 @@ impl AskPanel {
                 let prompt = panel.prompt_text();
                 let gt = get_terminal.clone();
                 let os = open_settings.clone();
-                Self::run_prompt(&panel, &prompt, false, &settings, move || gt(), move || os());
+                Self::run_prompt(
+                    &panel,
+                    &prompt,
+                    false,
+                    &settings,
+                    move || gt(),
+                    move || os(),
+                );
             }
         ));
     }
@@ -752,6 +760,38 @@ pub fn clear_shell_input_line(terminal: &Terminal) {
     terminal_tab::feed_text(terminal, "\u{15}");
 }
 
+/// The first part of a question, for showing in the conversation.
+fn question_preview(question: &str) -> String {
+    let question = question.trim();
+    if question.chars().count() <= QUESTION_PREVIEW_CHARS {
+        return question.to_string();
+    }
+    let cut: String = question.chars().take(QUESTION_PREVIEW_CHARS).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// The question sent for Explain: what to explain, and the text itself.
+pub fn explain_prompt(command: Option<&str>, output: &str) -> String {
+    match command {
+        Some(command) => {
+            let output = if output.trim().is_empty() {
+                "(no output)"
+            } else {
+                output
+            };
+            format!(
+                "Explain what happened when I ran this command in my terminal. If it failed, \
+                 say why and how to fix it. The first line is my shell prompt followed by the \
+                 command.\n\nCommand:\n```\n{command}\n```\n\nOutput:\n```\n{output}\n```"
+            )
+        }
+        None => format!(
+            "Explain this text from my terminal. If it shows an error, say why and how to \
+             fix it.\n\n```\n{output}\n```"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,33 +832,5 @@ mod tests {
     fn ignores_glob_inside_other_text() {
         // `??` must be its own token, not mid-word.
         assert!(extract_shell_ask_query("echo foo??bar", "??").is_none());
-    }
-}
-
-/// The first part of a question, for showing in the conversation.
-fn question_preview(question: &str) -> String {
-    let question = question.trim();
-    if question.chars().count() <= QUESTION_PREVIEW_CHARS {
-        return question.to_string();
-    }
-    let cut: String = question.chars().take(QUESTION_PREVIEW_CHARS).collect();
-    format!("{}…", cut.trim_end())
-}
-
-/// The question sent for Explain: what to explain, and the text itself.
-pub fn explain_prompt(command: Option<&str>, output: &str) -> String {
-    match command {
-        Some(command) => {
-            let output = if output.trim().is_empty() { "(no output)" } else { output };
-            format!(
-                "Explain what happened when I ran this command in my terminal. If it failed, \
-                 say why and how to fix it. The first line is my shell prompt followed by the \
-                 command.\n\nCommand:\n```\n{command}\n```\n\nOutput:\n```\n{output}\n```"
-            )
-        }
-        None => format!(
-            "Explain this text from my terminal. If it shows an error, say why and how to \
-             fix it.\n\n```\n{output}\n```"
-        ),
     }
 }

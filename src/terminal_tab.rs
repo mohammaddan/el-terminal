@@ -1,5 +1,5 @@
-use crate::settings::{AppSettings, ClipboardWrite, ThemeStyle};
 use crate::pty_bridge::{BridgeEvent, FinishedCommand};
+use crate::settings::{AppSettings, ClipboardWrite, ThemeStyle};
 use crate::terminal_links;
 use gtk4::gdk::prelude::DisplayExt;
 use gtk4::gdk::{ButtonEvent, EventType, RGBA};
@@ -112,8 +112,7 @@ fn wrap_with_scrollbar(terminal: &Terminal) -> gtk4::Overlay {
     let weak_bar = bar.downgrade();
     let on_scroll = fade.clone();
     adjustment.connect_value_changed(move |adjustment| {
-        let at_bottom =
-            adjustment.value() + adjustment.page_size() >= adjustment.upper() - 0.5;
+        let at_bottom = adjustment.value() + adjustment.page_size() >= adjustment.upper() - 0.5;
         // Leaving or returning to the bottom is the user scrolling; staying
         // there is just new output.
         let was_at_bottom = on_scroll.at_bottom.replace(at_bottom);
@@ -443,15 +442,21 @@ struct TextSpan {
     end_col: i64,
 }
 
+/// A terminal and the queue its bridge's events wait in.
+type EventSink = (
+    glib::WeakRef<Terminal>,
+    std::sync::mpsc::Receiver<BridgeEvent>,
+);
+
 thread_local! {
     static COMMAND_FINISHED: RefCell<Option<CommandFinishedHandler>> = const { RefCell::new(None) };
-    static CLIPBOARD_POLICY: Cell<ClipboardWrite> = Cell::new(ClipboardWrite::Ask);
+    static CLIPBOARD_POLICY: Cell<ClipboardWrite> = const { Cell::new(ClipboardWrite::Ask) };
     static COPY_STATE: RefCell<HashMap<usize, CopyState>> = RefCell::new(HashMap::new());
     /// Each running bridge, and the key of its entry in `EVENT_SINKS`.
     static BRIDGES: RefCell<HashMap<usize, (crate::pty_bridge::BridgeHandle, u64)>> =
         RefCell::new(HashMap::new());
     /// Where each bridge's events wait for the main thread, by key.
-    static EVENT_SINKS: RefCell<HashMap<u64, (glib::WeakRef<Terminal>, std::sync::mpsc::Receiver<BridgeEvent>)>> =
+    static EVENT_SINKS: RefCell<HashMap<u64, EventSink>> =
         RefCell::new(HashMap::new());
     static NEXT_SINK: Cell<u64> = const { Cell::new(0) };
 }
@@ -498,7 +503,11 @@ fn registry_sizes() -> [usize; 4] {
 
 #[cfg(test)]
 fn shell_pid(terminal: &Terminal) -> Option<u32> {
-    BRIDGES.with(|m| m.borrow().get(&terminal_key(terminal)).map(|(h, _)| h.pid()))
+    BRIDGES.with(|m| {
+        m.borrow()
+            .get(&terminal_key(terminal))
+            .map(|(h, _)| h.pid())
+    })
 }
 
 /// Whether the pane's shell, rather than a program it started, owns the
@@ -624,11 +633,31 @@ pub fn output_text(terminal: &Terminal) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// Most rows of scrollback read for Find in All Tabs.
+const SCROLLBACK_ROWS: i64 = 10_000;
+
+/// All the text a pane holds, oldest first, one line per line of output.
+pub fn scrollback_text(terminal: &Terminal) -> String {
+    let (_, cursor_row) = terminal.cursor_position();
+    // Below the cursor there can be more, e.g. a full-screen program.
+    let end = cursor_row.max(0) + terminal.row_count();
+    let kept = terminal.scrollback_lines();
+    let kept = if kept < 0 {
+        SCROLLBACK_ROWS
+    } else {
+        kept.min(SCROLLBACK_ROWS)
+    };
+    let start = (end - kept - terminal.row_count()).max(0);
+    let (text, _) =
+        terminal.text_range_format(Format::Text, start, 0, end, terminal.column_count());
+    text.map(|t| t.to_string()).unwrap_or_default()
+}
+
 /// Put output saved by the last session back in a new pane, with a dim line
 /// under it, before the shell prints its first prompt.
 pub fn show_restored_output(terminal: &Terminal, text: &str) {
     let mut bytes = text.replace('\n', "\r\n");
-    bytes.push_str(&format!("\r\n\x1b[2m── restored from last session ──\x1b[0m\r\n"));
+    bytes.push_str("\r\n\x1b[2m── restored from last session ──\x1b[0m\r\n");
     terminal.feed(bytes.as_bytes());
     with_copy_state(terminal, |state| state.restored = Some(text.to_string()));
 }
@@ -745,7 +774,7 @@ fn install_copy_handlers(terminal: &Terminal) {
     // Widget-relative coordinates. Deny the click so VTE (or the child, when it
     // has mouse tracking) still receives the press.
     let click = GestureClick::new();
-    click.set_button(gtk4::gdk::BUTTON_PRIMARY as u32);
+    click.set_button(gtk4::gdk::BUTTON_PRIMARY);
     click.set_propagation_phase(PropagationPhase::Capture);
     let weak = terminal.downgrade();
     click.connect_pressed(move |gesture, _n, x, y| {
@@ -780,7 +809,7 @@ fn install_copy_handlers(terminal: &Terminal) {
     release.connect_event(move |_controller, event| {
         if event.event_type() == EventType::ButtonRelease {
             if let Some(button) = event.downcast_ref::<ButtonEvent>() {
-                if button.button() == gtk4::gdk::BUTTON_PRIMARY as u32 {
+                if button.button() == gtk4::gdk::BUTTON_PRIMARY {
                     if let Some(terminal) = weak.upgrade() {
                         end_drag_at_last_point(&terminal);
                     }
@@ -973,7 +1002,11 @@ fn osc52_prompt_detail(tab_title: &str, text: &str) -> String {
     if count > OSC52_PREVIEW_CHARS {
         preview.push('…');
     }
-    let noun = if count == 1 { "character" } else { "characters" };
+    let noun = if count == 1 {
+        "character"
+    } else {
+        "characters"
+    };
     format!(
         "A program in “{tab_title}” wants to put {count} {noun} on your clipboard:\n\n{preview}\n\n\
          You can change this in Settings → Clipboard."
@@ -1163,6 +1196,20 @@ pub fn title_from_terminal(terminal: &Terminal) -> String {
         .unwrap_or_else(default_title)
 }
 
+fn shorten_path(path: &std::path::Path) -> String {
+    if let Some(home) = env::var_os("HOME") {
+        if let Ok(stripped) = path.strip_prefix(&home) {
+            if stripped.as_os_str().is_empty() {
+                return "~".into();
+            }
+            return format!("~/{}", stripped.display());
+        }
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     mod leaks {
@@ -1192,7 +1239,9 @@ mod tests {
         /// display, so it is skipped without one (run it under xvfb-run).
         #[test]
         fn closing_panes_frees_terminals_and_ends_shells() {
-            if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            if std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            {
                 eprintln!("skipped: no display");
                 return;
             }
@@ -1212,11 +1261,19 @@ mod tests {
                 window.set_child(Some(&paned));
                 window.present();
 
-                let pids: Vec<u32> = [&left, &right].iter().filter_map(|t| shell_pid(t)).collect();
+                let pids: Vec<u32> = [&left, &right]
+                    .iter()
+                    .filter_map(|t| shell_pid(t))
+                    .collect();
                 assert_eq!(pids.len(), 2, "both panes run behind the bridge");
-                assert!(spin_until(5, || pids.iter().all(|&p| process_state(p) == Some('S'))));
+                assert!(spin_until(5, || pids
+                    .iter()
+                    .all(|&p| process_state(p) == Some('S'))));
                 let after_open = registry_sizes();
-                assert!(after_open.iter().zip(before).all(|(a, b)| *a == b + 2), "{after_open:?}");
+                assert!(
+                    after_open.iter().zip(before).all(|(a, b)| *a == b + 2),
+                    "{after_open:?}"
+                );
 
                 let weak = [left.downgrade(), right.downgrade()];
                 drop((left, right, left_node, right_node, paned));
@@ -1225,10 +1282,17 @@ mod tests {
 
                 let freed = spin_until(5, || weak.iter().all(|w| w.upgrade().is_none()));
                 assert!(freed, "a closed terminal is still alive");
-                assert_eq!(registry_sizes(), before, "state left behind for closed terminals");
+                assert_eq!(
+                    registry_sizes(),
+                    before,
+                    "state left behind for closed terminals"
+                );
                 let ended = spin_until(5, || pids.iter().all(|&p| process_state(p).is_none()));
                 let states: Vec<_> = pids.iter().map(|&p| process_state(p)).collect();
-                assert!(ended, "shells still around after closing (state per pid: {states:?})");
+                assert!(
+                    ended,
+                    "shells still around after closing (state per pid: {states:?})"
+                );
             });
         }
     }
@@ -1377,18 +1441,4 @@ mod tests {
         let span = span_between(0, 0, 5, 1);
         assert_eq!(extract_span(&rows, &span), "COPYTARGET_ABC\nsecond");
     }
-}
-
-fn shorten_path(path: &std::path::Path) -> String {
-    if let Some(home) = env::var_os("HOME") {
-        if let Ok(stripped) = path.strip_prefix(&home) {
-            if stripped.as_os_str().is_empty() {
-                return "~".into();
-            }
-            return format!("~/{}", stripped.display());
-        }
-    }
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
 }

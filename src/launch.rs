@@ -10,6 +10,8 @@ pub struct LaunchOptions {
     pub command: Option<String>,
     /// Accepted for CLI compatibility; every launch is already a new window.
     pub new_window: bool,
+    /// Launch profile to open (`--profile NAME`).
+    pub profile: Option<String>,
 }
 
 static OPTIONS: OnceLock<LaunchOptions> = OnceLock::new();
