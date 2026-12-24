@@ -1,6 +1,6 @@
 [package]
 name = "el-terminal"
-version = "1.19.1"
+version = "1.19.2"
 edition = "2021"
 description = "El-Terminal — lightweight borderless terminal emulator (GTK4 + VTE)"
 license = "MIT"
