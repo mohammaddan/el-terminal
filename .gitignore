@@ -3,3 +3,9 @@
 **/*.rs.bk
 .DS_Store
 git-commit.md
+
+# makepkg's work folders and packages. Cargo skips ignored files when it scans
+# the source tree; without this it fails on pkg/, which makepkg makes unreadable.
+/packaging/arch/pkg/
+/packaging/arch/src/
+/packaging/arch/*.pkg.tar.*
