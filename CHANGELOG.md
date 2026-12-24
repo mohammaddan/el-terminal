@@ -3,7 +3,7 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
-## Unreleased
+## 1.20.0 - 2026-12-24
 
 ### Added
 - Themes set the color of the line between panes and the line between commands (`pane_separator` and `prompt_separator`). Change both, opacity included, in **Settings → Appearance → Window colors**. Custom themes without them keep the look they had.
