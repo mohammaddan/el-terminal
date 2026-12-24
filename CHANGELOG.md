@@ -3,7 +3,7 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
-## Unreleased
+## 1.21.0 - 2026-12-24
 
 ### Added
 - **Command time and result**: the line below a command shows how long it took (from one second) and turns red with the exit status if it failed. The command palette has **Go to Previous Failed Command** and **Explain Last Failed Command**; give them shortcuts in **Settings → Keyboard**. New bash, zsh and fish panes load a small hook for this, without changing your shell's files. Turn it off in **Settings → Terminal → Command time and result**.
