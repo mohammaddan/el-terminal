@@ -54,7 +54,14 @@ jobs:
       # Under a virtual display, so the GTK tests (closing panes frees
       # terminals and ends their shells) run too instead of skipping.
       - name: Test
-        run: xvfb-run -a env -u WAYLAND_DISPLAY GDK_BACKEND=x11 cargo test --locked
+        run: |
+          set -o pipefail
+          xvfb-run -a env -u WAYLAND_DISPLAY GDK_BACKEND=x11 cargo test --locked 2>&1 | tee test.log && exit
+          # Say what failed on the run's page, which needs no sign-in to read.
+          grep -A3 "panicked at" test.log | head -30 | while IFS= read -r line; do
+            echo "::error title=Failed test::$line"
+          done
+          exit 1
 
       - name: Keep the build for the UI tests
         uses: actions/upload-artifact@v4

@@ -13,6 +13,8 @@
 #                     All Tabs are then checked inside that session. Its
 #                     host must share this machine's files.
 #   UI_SMOKE_DISPLAY  X display to use (default :97)
+#   UI_SMOKE_RELEASE  set to 1 for a release build, which can't crash on
+#                     request; skips the crash report checks
 #
 # Everything runs in a throwaway HOME and XDG folders, so your own settings
 # are never touched.
@@ -166,13 +168,15 @@ fi
 
 # 0. A crash leaves a report behind (debug builds crash on request).
 CRASHES=$WORK/state/el-terminal/crashes
-(cd "$WORK" && EL_TERMINAL_TEST_CRASH=1 timeout 20 "$BIN" >"$WORK/crash.log" 2>&1)
-REPORT=$(find "$CRASHES" -name 'crash-*.new.txt' 2>/dev/null | head -1)
-[ -n "$REPORT" ] || { cat "$WORK/crash.log"; fail "a crash left no report"; }
-grep -q '^Panic: test crash' "$REPORT" || fail "the report lacks the panic message"
-grep -q '^Version: ' "$REPORT" || fail "the report lacks the version"
-grep -qF "$HOME" "$REPORT" && fail "the report shows the home folder"
-pass "a crash saves a report"
+if [ -z "${UI_SMOKE_RELEASE:-}" ]; then
+    (cd "$WORK" && EL_TERMINAL_TEST_CRASH=1 timeout 20 "$BIN" >"$WORK/crash.log" 2>&1)
+    REPORT=$(find "$CRASHES" -name 'crash-*.new.txt' 2>/dev/null | head -1)
+    [ -n "$REPORT" ] || { cat "$WORK/crash.log"; fail "a crash left no report"; }
+    grep -q '^Panic: test crash' "$REPORT" || fail "the report lacks the panic message"
+    grep -q '^Version: ' "$REPORT" || fail "the report lacks the version"
+    grep -qF "$HOME" "$REPORT" && fail "the report shows the home folder"
+    pass "a crash saves a report"
+fi
 
 (cd "$WORK" && exec "$BIN" --profile smoke >"$LOG" 2>&1) &
 APP_PID=$!
@@ -185,9 +189,11 @@ wait_for "$OUT/pane3" 10 || fail "profile pane 3 did not run its command"
 [ "$(cat "$OUT/pane2")" = "$WORK/a" ] || fail "pane 2 should share the profile's folder"
 [ "$(cat "$OUT/pane3")" = "$WORK/b" ] || fail "pane 3 is in $(cat "$OUT/pane3"), not $WORK/b"
 pass "--profile opens a three-pane layout in the right folders ($(basename "$SHELL_PATH"), $BACKEND)"
-[ -e "$REPORT" ] && fail "the crash report wasn't mentioned at start"
-[ -n "$(find "$CRASHES" -name 'crash-*.txt' ! -name '*.new.txt')" ] || fail "the crash report is gone"
-pass "the next start mentions the crash"
+if [ -z "${UI_SMOKE_RELEASE:-}" ]; then
+    [ -e "$REPORT" ] && fail "the crash report wasn't mentioned at start"
+    [ -n "$(find "$CRASHES" -name 'crash-*.txt' ! -name '*.new.txt')" ] || fail "the crash report is gone"
+    pass "the next start mentions the crash"
+fi
 
 if [ "$BACKEND" = x11 ]; then
     WINDOW=$(xdotool search --name El-Terminal | tail -1)
