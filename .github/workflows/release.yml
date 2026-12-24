@@ -6,93 +6,47 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  deb:
-    name: Build Ubuntu .deb
+  version:
+    name: Tag matches Cargo.toml
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || {
+            echo "tag $GITHUB_REF_NAME, but Cargo.toml has $version"
+            exit 1
+          }
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+  packages:
+    name: Packages
+    needs: version
+    uses: ./.github/workflows/packages.yml
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            pkg-config \
-            libgtk-4-dev \
-            libvte-2.91-gtk4-dev \
-            dpkg-dev \
-            libclang-dev
+  # Only when every package was built, installed and opened, so a release
+  # never goes out with one missing.
+  publish:
+    name: Publish
+    needs: packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Get the packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
 
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
-
-      - name: Build .deb
-        run: cargo deb
-
-      - name: Upload release assets
+      - name: Create the release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/debian/*.deb
+          files: dist/*
+          fail_on_unmatched_files: true
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  rpm:
-    name: Build Fedora .rpm
-    runs-on: ubuntu-24.04
-    container: fedora:41
-    steps:
-      - name: Install build tools
-        run: dnf install -y rpm-build cargo rust gcc gtk4-devel vte291-gtk4-devel
-
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build .rpm
-        run: |
-          rpmbuild -bb \
-            --define "srcdir $PWD" \
-            --define "pkgversion ${GITHUB_REF_NAME#v}" \
-            packaging/rpm/el-terminal.spec
-          mkdir -p dist
-          find ~/rpmbuild/RPMS -name '*.rpm' -exec cp {} dist/ \;
-
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.rpm
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  arch:
-    name: Build Arch package
-    runs-on: ubuntu-24.04
-    container: archlinux:latest
-    steps:
-      - name: Install build tools
-        run: pacman -Syu --noconfirm --needed base-devel cargo gtk4 vte4 git
-
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # makepkg refuses to run as root. A login shell (su -) gives cargo the
-      # builder's own home folder instead of root's.
-      - name: Build package
-        run: |
-          useradd -m builder
-          chown -R builder .
-          su - builder -c "cd '$PWD/packaging/arch' && makepkg --noconfirm"
-
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: packaging/arch/*.pkg.tar.zst
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

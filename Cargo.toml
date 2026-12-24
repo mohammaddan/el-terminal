@@ -19,6 +19,7 @@ Supports multi-tab sessions, split panes, themes, and optional Ask AI."""
 depends = "$auto"
 recommends = "el-terminal-nautilus"
 maintainer-scripts = "packaging/debian/"
+license-file = ["LICENSE", "0"]
 assets = [
     [
         "target/release/el-terminal",

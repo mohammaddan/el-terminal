@@ -1,0 +1,162 @@
+name: Packages
+
+# Builds every package, then installs each in a clean container and opens the
+# app. Runs when something that affects packages changes, by hand (Run
+# workflow), and as the first part of a release.
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "packaging/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "LICENSE"
+      - ".gitignore"
+      - ".github/workflows/packages.yml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "LICENSE"
+      - ".gitignore"
+      - ".github/workflows/packages.yml"
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    name: Build Ubuntu .deb
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libvte-2.91-gtk4-dev \
+            dpkg-dev \
+            libclang-dev
+
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+
+      - name: Build .deb
+        run: cargo deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-deb
+          path: target/debian/*.deb
+          if-no-files-found: error
+
+  # Built on the oldest supported Fedora, so it installs on the newer ones.
+  rpm:
+    name: Build Fedora .rpm
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    steps:
+      - name: Install build tools
+        run: dnf install -y rpm-build cargo rust gcc gtk4-devel vte291-gtk4-devel
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build .rpm
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          rpmbuild -bb \
+            --define "srcdir $PWD" \
+            --define "pkgversion $version" \
+            packaging/rpm/el-terminal.spec
+          mkdir -p dist
+          find ~/rpmbuild/RPMS -name '*.rpm' -exec cp {} dist/ \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  arch:
+    name: Build Arch package
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed base-devel cargo gtk4 vte4 git
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # makepkg refuses to run as root. A login shell (su -) gives cargo the
+      # builder's own home folder instead of root's.
+      - name: Build package
+        run: |
+          useradd -m builder
+          chown -R builder .
+          su - builder -c "cd '$PWD/packaging/arch' && makepkg --noconfirm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-arch
+          path: packaging/arch/*.pkg.tar.zst
+          if-no-files-found: error
+
+  check:
+    name: Install on ${{ matrix.name }}
+    needs: [deb, rpm, arch]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04
+            package: package-deb
+            install: apt-get update && apt-get install -y ./dist/*.deb xvfb
+          - name: Fedora 44
+            image: fedora:44
+            package: package-rpm
+            install: dnf install -y ./dist/*.rpm xorg-x11-server-Xvfb
+          - name: Fedora 45
+            image: fedora:45
+            package: package-rpm
+            install: dnf install -y ./dist/*.rpm xorg-x11-server-Xvfb
+          - name: Arch
+            image: archlinux:latest
+            package: package-arch
+            install: pacman -Syu --noconfirm xorg-server-xvfb && pacman -U --noconfirm ./dist/*.pkg.tar.zst
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get the package
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.package }}
+          path: dist
+
+      - name: Install it
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: ${{ matrix.install }}
+
+      - name: Check the files and open the app
+        run: packaging/check-installed.sh

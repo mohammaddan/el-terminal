@@ -140,7 +140,7 @@ Paths with spaces or Unicode work as normal arguments. For directories whose nam
 
 ## Install a release
 
-Each [release](https://github.com/mohammaddan/el-terminal/releases) has packages for Ubuntu 24.04 (`.deb`), Fedora 41 (`.rpm`) and Arch Linux (`.pkg.tar.zst`):
+Each [release](https://github.com/mohammaddan/el-terminal/releases) has packages for Ubuntu 24.04 (`.deb`), Fedora 44 and later (`.rpm`) and Arch Linux (`.pkg.tar.zst`):
 
 ```bash
 sudo apt install ./el-terminal_*_amd64.deb          # Ubuntu / Debian
@@ -231,6 +231,8 @@ If El-Terminal crashes, it saves a report (version, system, the error and a back
 ```
 
 
+The Packages workflow builds every package, installs each in a clean container and opens the app. It runs when a push to `main` changes the version or anything under `packaging/`, so push the release commit and wait for it to pass before pushing the tag. The Release workflow runs it again and publishes only if every package passes.
+
 Optional checks before tagging:
 
 ```bash
@@ -273,3 +275,7 @@ src/
   chrome.rs        # rounded frosted fill + grain
   theme.css        # colors and chrome
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

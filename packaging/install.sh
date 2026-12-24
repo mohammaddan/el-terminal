@@ -20,5 +20,6 @@ install -Dm644 "$ROOT/packaging/el-terminal.png" \
     "$DESTDIR/usr/share/pixmaps/el-terminal.png"
 install -Dm644 "$ROOT/packaging/xdg-terminals.list.example" \
     "$DESTDIR/usr/share/doc/el-terminal/xdg-terminals.list.example"
+install -Dm644 "$ROOT/LICENSE" "$DESTDIR/usr/share/licenses/el-terminal/LICENSE"
 install -d "$DESTDIR/usr/share/el-terminal/themes"
 install -m644 "$ROOT"/themes/*.json "$DESTDIR/usr/share/el-terminal/themes/"
