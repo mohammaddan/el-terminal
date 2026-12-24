@@ -57,7 +57,9 @@ jobs:
         run: cargo install cargo-deb --locked
 
       - name: Build .deb
-        run: cargo deb
+        run: |
+          cargo deb
+          cargo deb --variant=nautilus
 
       - uses: actions/upload-artifact@v4
         with:

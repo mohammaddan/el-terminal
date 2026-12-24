@@ -1,0 +1,123 @@
+name: Apt repository
+
+# Puts the .deb files of the latest releases in a signed apt repository on
+# GitHub Pages, so Ubuntu users get new versions with their other updates.
+# Skips itself until the secret APT_SIGNING_KEY is set; see
+# packaging/README.md.
+#
+# A workflow of its own, not a job in Release: Pages accepts deployments from
+# main only, and Release runs on a tag. A problem here can't hold up a release.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+
+jobs:
+  build:
+    name: Build
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      ready: ${{ steps.key.outputs.ready }}
+      url: ${{ steps.build.outputs.url }}
+      version: ${{ steps.build.outputs.version }}
+    env:
+      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Look for the signing key
+        id: key
+        run: |
+          if [ -n "$APT_SIGNING_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::APT_SIGNING_KEY isn't set, so there's no apt repository to update"
+          fi
+
+      - name: Checkout
+        if: steps.key.outputs.ready
+        uses: actions/checkout@v4
+
+      - name: Get the packages of the latest releases
+        if: steps.key.outputs.ready
+        run: |
+          mkdir debs
+          gh release list --exclude-drafts --exclude-pre-releases --limit 5 \
+            --json tagName --jq '.[].tagName' |
+            while read -r tag; do
+              gh release download "$tag" --pattern '*.deb' --dir debs </dev/null
+            done
+          ls debs
+
+      - name: Build the repository
+        if: steps.key.outputs.ready
+        id: build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apt-utils gnupg
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
+          url="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          packaging/apt/build-repo.sh debs site "$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          version=$(for deb in debs/el-terminal_*.deb; do dpkg-deb -f "$deb" Version; done | sort -V | tail -n1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.key.outputs.ready
+        with:
+          path: site
+
+  deploy:
+    name: Publish
+    needs: build
+    if: needs.build.outputs.ready
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  check:
+    name: Install from it
+    needs: [build, deploy]
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The same steps the repository's page gives.
+      - name: Add the repository and install
+        run: |
+          apt-get update
+          apt-get install -y wget ca-certificates xvfb
+          url="${{ needs.build.outputs.url }}"
+          wget -qO /etc/apt/keyrings/el-terminal.asc "$url/el-terminal.asc"
+          wget -qO /etc/apt/sources.list.d/el-terminal.sources "$url/el-terminal.sources"
+          # Pages can serve the previous files for some minutes.
+          want="${{ needs.build.outputs.version }}"
+          for try in $(seq 20); do
+            apt-get update
+            apt-cache policy el-terminal | grep -q "Candidate: $want\$" && break
+            sleep 30
+          done
+          apt-get install -y el-terminal
+          have=$(dpkg-query -W -f '${Version}' el-terminal)
+          [ "$have" = "$want" ] || { echo "installed $have, expected $want"; exit 1; }
+
+      - name: Check the files and open the app
+        run: packaging/check-installed.sh

@@ -1267,7 +1267,7 @@ mod tests {
                     .filter_map(|t| shell_pid(t))
                     .collect();
                 assert_eq!(pids.len(), 2, "both panes run behind the bridge");
-                assert!(spin_until(5, || pids
+                assert!(spin_until(30, || pids
                     .iter()
                     .all(|&p| process_state(p) == Some('S'))));
                 let after_open = registry_sizes();
@@ -1281,14 +1281,14 @@ mod tests {
                 window.destroy();
                 drop(window);
 
-                let freed = spin_until(5, || weak.iter().all(|w| w.upgrade().is_none()));
+                let freed = spin_until(30, || weak.iter().all(|w| w.upgrade().is_none()));
                 assert!(freed, "a closed terminal is still alive");
                 assert_eq!(
                     registry_sizes(),
                     before,
                     "state left behind for closed terminals"
                 );
-                let ended = spin_until(5, || pids.iter().all(|&p| process_state(p).is_none()));
+                let ended = spin_until(30, || pids.iter().all(|&p| process_state(p).is_none()));
                 let states: Vec<_> = pids.iter().map(|&p| process_state(p)).collect();
                 assert!(
                     ended,

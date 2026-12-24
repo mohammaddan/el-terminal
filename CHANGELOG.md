@@ -3,6 +3,14 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
+## Unreleased
+
+### Added
+- Releases include `el-terminal-nautilus`, which adds **Open in El-Terminal** to the Files menu.
+
+### Fixed
+- A "finished" notification could name the shell instead of the command, when the command was noticed just as it started.
+
 ## 1.20.0 - 2026-12-24
 
 ### Added

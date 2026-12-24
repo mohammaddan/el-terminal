@@ -1,0 +1,30 @@
+# Maintainer: mohammaddan <https://github.com/mohammaddan>
+# Generated from packaging/aur in the El-Terminal repository.
+
+pkgname=el-terminal
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Lightweight borderless terminal emulator (GTK4 + VTE)'
+arch=('x86_64')
+url='https://github.com/mohammaddan/el-terminal'
+license=('MIT')
+depends=('gtk4' 'vte4' 'glib2' 'cairo' 'pango' 'gcc-libs' 'glibc')
+makedepends=('cargo')
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('@SHA256@')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    cargo fetch --locked
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    cargo build --release --frozen --target-dir target
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    packaging/install.sh "$pkgdir" target/release/el-terminal
+}

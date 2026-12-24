@@ -1,0 +1,79 @@
+name: AUR
+
+# Builds the AUR package of the latest release in a clean Arch container,
+# installs it and opens the app. Then pushes it to the AUR, if the secret
+# AUR_SSH_KEY is set; see packaging/README.md. Changes to packaging/aur are
+# only built, not pushed.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "packaging/aur/**"
+      - ".github/workflows/aur.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur
+
+jobs:
+  aur:
+    name: Build and push
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed base-devel cargo gtk4 vte4 git openssh xorg-server-xvfb
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # makepkg refuses to run as root.
+      - name: Build the package
+        run: |
+          version=$(git ls-remote --tags --refs --sort=-v:refname \
+            "https://github.com/$GITHUB_REPOSITORY" 'v*' | head -n1 | sed 's|.*refs/tags/v||')
+          echo "version=$version" >> "$GITHUB_ENV"
+          useradd -m builder
+          packaging/aur/pkgbuild.sh "$version" > /home/builder/PKGBUILD
+          chown builder /home/builder/PKGBUILD
+          su - builder -c 'makepkg --noconfirm && makepkg --printsrcinfo > .SRCINFO'
+          cat /home/builder/.SRCINFO
+
+      - name: Install it
+        run: pacman -U --noconfirm /home/builder/*.pkg.tar.zst
+
+      - name: Check the files and open the app
+        run: packaging/check-installed.sh
+
+      - name: Push to the AUR
+        if: github.event_name != 'push'
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_KEY" ]; then
+            echo "::notice::AUR_SSH_KEY isn't set, so the package wasn't pushed to the AUR"
+            exit 0
+          fi
+          keys=$(mktemp -d)
+          printf '%s\n' "$AUR_SSH_KEY" > "$keys/key"
+          chmod 600 "$keys/key"
+          export GIT_SSH_COMMAND="ssh -i $keys/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/packaging/aur/known_hosts"
+          git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/el-terminal.git "$keys/aur"
+          cp /home/builder/PKGBUILD /home/builder/.SRCINFO "$keys/aur/"
+          cd "$keys/aur"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "the AUR already has $version"
+            exit 0
+          fi
+          git -c user.name="$GITHUB_REPOSITORY_OWNER" \
+            -c user.email="$GITHUB_REPOSITORY_OWNER@users.noreply.github.com" \
+            commit -m "Update to $version"
+          git push origin HEAD:master

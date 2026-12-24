@@ -236,6 +236,8 @@ The Packages workflow builds every package, installs each in a clean container a
 
 Each release's notes are its section in [CHANGELOG.md](CHANGELOG.md): add changes under **Unreleased** as you make them, and rename that heading to the version and date (`## 1.20.0 - 2027-01-31`) in the release commit. The release stops if the version has no section. Editing the changelog later updates the release pages too.
 
+After a release, two more workflows can update an apt repository and the AUR. [packaging/README.md](packaging/README.md) has the one-time setup.
+
 Optional checks before tagging:
 
 ```bash
@@ -249,7 +251,6 @@ Inspect or edit the release after the workflow finishes:
 ```bash
 gh release list
 gh release view v0.4.0
-gh release upload v0.4.0 target/debian/*.deb --clobber   # e.g. add nautilus .deb built locally
 ```
 
 ## Layout

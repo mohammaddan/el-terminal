@@ -82,6 +82,8 @@ struct CommandTracker {
 struct RunningCommand {
     pgrp: i32,
     name: String,
+    /// The name is still the shell's own command line.
+    unnamed: bool,
     started: Instant,
 }
 
@@ -98,6 +100,9 @@ impl CommandTracker {
     /// command at its next poll, so the start comes from the process itself.
     /// A job stopped with Ctrl+Z also hands the foreground back, so
     /// `is_stopped` keeps that from counting.
+    ///
+    /// Between fork and exec a command is still a copy of the shell and shows
+    /// the shell's command line, so that name is read again on later checks.
     fn update(
         &mut self,
         foreground: i32,
@@ -111,14 +116,25 @@ impl CommandTracker {
         if foreground != self.shell_pid {
             // `a; b` hands the foreground from job to job: one command, timed
             // from the first.
-            if self.running.is_none() {
-                let (name, age) = describe(foreground);
-                let started = age.and_then(|age| now.checked_sub(age)).unwrap_or(now);
-                self.running = Some(RunningCommand {
-                    pgrp: foreground,
-                    name,
-                    started,
-                });
+            match &mut self.running {
+                None => {
+                    let (name, age) = describe(foreground);
+                    let started = age.and_then(|age| now.checked_sub(age)).unwrap_or(now);
+                    self.running = Some(RunningCommand {
+                        pgrp: foreground,
+                        unnamed: name == describe(self.shell_pid).0,
+                        name,
+                        started,
+                    });
+                }
+                Some(running) if running.unnamed && running.pgrp == foreground => {
+                    // No age means the process is gone, and its name with it.
+                    if let (name, Some(_)) = describe(foreground) {
+                        running.unnamed = name == describe(self.shell_pid).0;
+                        running.name = name;
+                    }
+                }
+                Some(_) => {}
             }
             return None;
         }
@@ -976,7 +992,49 @@ mod tests {
         assert_eq!(truncate_chars("ls -la", COMMAND_NAME_MAX_CHARS), "ls -la");
     }
 
-    /// End to end: an interactive bash behind the bridge runs `sleep`, and
+    /// Upper bound for things that should happen soon: far more than a busy
+    /// CI machine needs, so only a real failure reaches it.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < PATIENCE, "gave up waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Caught between fork and exec, a command still shows the shell's own
+    /// command line. The real name replaces it at the next check.
+    #[test]
+    fn a_command_seen_before_exec_gets_its_real_name() {
+        let start = Instant::now();
+        let mut t = CommandTracker::new(100);
+        let forked = |_| ("bash -i".to_string(), Some(Duration::ZERO));
+        let execed = |pid| match pid {
+            100 => ("bash -i".to_string(), Some(Duration::from_secs(60))),
+            _ => ("make".to_string(), Some(Duration::from_secs(1))),
+        };
+        let gone = |pid| match pid {
+            100 => ("bash -i".to_string(), Some(Duration::from_secs(60))),
+            _ => ("command".to_string(), None),
+        };
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!(t.update(200, at(0), forked, |_| false), None);
+        assert_eq!(t.update(200, at(1), execed, |_| false), None);
+        assert_eq!(t.update(200, at(2), gone, |_| false), None);
+        let done = t.update(100, at(12), gone, |_| false).unwrap();
+        assert_eq!(done.name, "make");
+        assert_eq!(done.duration, Duration::from_secs(12));
+
+        // A subshell never execs: it keeps the shell's name.
+        assert_eq!(t.update(300, at(20), forked, |_| false), None);
+        assert_eq!(t.update(300, at(21), gone, |_| false), None);
+        let done = t.update(100, at(22), gone, |_| false).unwrap();
+        assert_eq!(done.name, "bash -i");
+    }
+
+    /// End to end: an interactive bash behind the bridge runs `cat`, and
     /// the bridge reports it finished with the right name and duration.
     #[test]
     fn bridge_reports_a_finished_command_from_a_real_shell() {
@@ -1013,6 +1071,8 @@ mod tests {
         set_nonblock(wake_r.as_raw_fd()).unwrap();
         let foreground = Arc::new(AtomicBool::new(false));
         let flag = foreground.clone();
+        let line = Arc::new(LineState::default());
+        let bridge_line = line.clone();
         let bridge = thread::spawn(move || {
             run_bridge(
                 shell_master,
@@ -1024,7 +1084,7 @@ mod tests {
                 &AtomicUsize::new(1),
                 &AtomicBool::new(false),
                 &Mutex::new(None),
-                &LineState::default(),
+                &bridge_line,
                 true,
                 move |event| {
                     let _ = tx.send(event);
@@ -1032,32 +1092,28 @@ mod tests {
             );
         });
 
-        // Let bash start, then "type" a command like VTE would.
-        thread::sleep(Duration::from_millis(300));
-        assert!(
-            foreground.load(Ordering::Relaxed),
-            "shell should own the terminal at its prompt"
-        );
-        write_all_fd(keyboard.as_raw_fd(), b"sleep 0.4\n").unwrap();
-        thread::sleep(Duration::from_millis(250));
-        assert!(
-            !foreground.load(Ordering::Relaxed),
-            "sleep should own the terminal"
-        );
+        // Let bash reach its prompt, then "type" a command like VTE would.
+        // `cat` runs until it's told to stop, however slow this machine is.
+        wait_until("the shell at its prompt", || {
+            foreground.load(Ordering::Relaxed) && line.editing.load(Ordering::Relaxed)
+        });
+        write_all_fd(keyboard.as_raw_fd(), b"cat -u\n").unwrap();
+        wait_until("cat owning the terminal", || {
+            !foreground.load(Ordering::Relaxed)
+        });
+        // Long enough for the bridge to look again, in case it saw the command
+        // before exec.
+        thread::sleep(Duration::from_millis(500));
+        write_all_fd(keyboard.as_raw_fd(), b"\x04").unwrap();
 
         let event = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PATIENCE)
             .expect("no command-finished event");
         match event {
             BridgeEvent::CommandFinished(done) => {
-                assert_eq!(done.name, "sleep 0.4");
+                assert_eq!(done.name, "cat -u");
                 assert!(
-                    done.duration >= Duration::from_millis(300),
-                    "{:?}",
-                    done.duration
-                );
-                assert!(
-                    done.duration < Duration::from_secs(3),
+                    done.duration >= Duration::from_millis(400),
                     "{:?}",
                     done.duration
                 );
@@ -1109,7 +1165,9 @@ mod tests {
                 vte_slave,
                 vte_master,
                 wake_r,
-                -1,
+                // No process owns this PTY's foreground, which reads as group 0:
+                // to the bridge, the shell is at its prompt.
+                0,
                 &AtomicBool::new(false),
                 &AtomicUsize::new(1),
                 &AtomicBool::new(false),
@@ -1129,23 +1187,15 @@ mod tests {
             line: Arc::default(),
         };
 
-        let wait_for = |want: (u16, u16)| {
-            let start = std::time::Instant::now();
-            while winsize(shell_size_fd.as_raw_fd()) != want {
-                assert!(
-                    start.elapsed() < std::time::Duration::from_millis(100),
-                    "shell PTY size not updated in time"
-                );
-                thread::sleep(std::time::Duration::from_millis(2));
-            }
-        };
+        let size_is = |want| winsize(shell_size_fd.as_raw_fd()) == want;
         // Initial size is copied on the bridge's first pass.
-        wait_for((24, 80));
-        // Let the bridge settle into its 200 ms poll, then resize and nudge.
-        thread::sleep(std::time::Duration::from_millis(20));
+        wait_until("the initial size", || size_is((24, 80)));
+        // An idle bridge stops checking on its own (`poll_timeout`), so from
+        // here only the nudge can make it copy the new size.
+        thread::sleep(IDLE_AFTER + Duration::from_millis(500));
         set_winsize(vte_size_fd.as_raw_fd(), 40, 132);
         handle.sync_size();
-        wait_for((40, 132));
+        wait_until("the new size", || size_is((40, 132)));
 
         handle.stop();
         bridge.join().unwrap();
