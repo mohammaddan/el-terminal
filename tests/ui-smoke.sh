@@ -169,6 +169,11 @@ else
     unset WAYLAND_DISPLAY
 fi
 
+# The shortcut list prints in any terminal, without opening a window.
+"$BIN" --shortcuts >"$WORK/shortcuts.txt" 2>"$LOG" || fail "--shortcuts failed"
+grep -q 'Ctrl+Shift+P.*All commands' "$WORK/shortcuts.txt" || fail "--shortcuts printed: $(cat "$WORK/shortcuts.txt")"
+pass "--shortcuts prints the list"
+
 # 0. A crash leaves a report behind (debug builds crash on request).
 CRASHES=$WORK/state/el-terminal/crashes
 if [ -z "${UI_SMOKE_RELEASE:-}" ]; then

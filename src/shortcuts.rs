@@ -206,7 +206,8 @@ pub fn accel_from_press(
 }
 
 /// Human label for an accelerator, modifiers first as the README writes
-/// them (`Ctrl+Shift+T`). Needs GTK running for the key's name.
+/// them (`Ctrl+Shift+T`). Without GTK running, as for `--shortcuts`, the key's
+/// name isn't translated.
 pub fn label(accel: &str) -> String {
     let Some((key, mods)) = parse(accel) else {
         return String::new();
@@ -223,7 +224,18 @@ pub fn label(accel: &str) -> String {
     .collect();
     let key_label = match key.to_unicode() {
         Some(c) if c.is_alphabetic() => c.to_uppercase().to_string(),
-        _ => gtk4::accelerator_get_label(key, ModifierType::empty()).to_string(),
+        _ if gtk4::is_initialized() => {
+            gtk4::accelerator_get_label(key, ModifierType::empty()).to_string()
+        }
+        Some(c) if !c.is_control() && !c.is_whitespace() => c.to_string(),
+        _ => {
+            let name = key.name().unwrap_or_default().replace('_', " ");
+            let mut chars = name.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
     };
     parts.push(key_label);
     parts.join("+")

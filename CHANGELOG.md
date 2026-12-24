@@ -3,6 +3,14 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
+## Unreleased
+
+### Added
+- `el-terminal --shortcuts` prints your current keyboard shortcuts in any terminal, with the El-Terminal logo beside them when there is room.
+
+### Changed
+- The shortcut list shown when the first window opens has the logo too, and also appears when the last session is restored.
+
 ## 1.21.0 - 2026-12-24
 
 ### Added

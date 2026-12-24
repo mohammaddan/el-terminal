@@ -34,7 +34,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Paste protection: pasting several lines, `sudo`, or hidden characters shows the text first and asks, whether you paste with the keyboard, the middle mouse button or by dropping text. Full-screen programs such as vim are left alone. **Settings → Terminal → Ask before risky pastes** turns it off
 - A thin line above each prompt separates one command and its output from the next (**Settings → Terminal**). In zsh it gets a blank row to itself, and goes above the first line of a two-line prompt; in other shells it does too if your prompt starts with a blank line
 - Command time and result: that line shows how long the command took (from one second), and turns red with the exit status if it failed. **Go to Previous Failed Command** and **Explain Last Failed Command** are in the command palette. New bash, zsh and fish panes load a small hook for this, kept in `~/.cache/el-terminal/shell/`; your shell's files aren't changed. Other shells show the time only, and commands inside an SSH session aren't reported
-- The first tab of the first window opens with a short list of your current shortcuts (**Settings → Terminal → Startup** turns it off)
+- The first window opens with a short list of your current shortcuts beside the logo, under the restored output if there is any (**Settings → Terminal → Startup** turns it off). `el-terminal --shortcuts` prints it in any terminal
 - Jump between earlier commands in the scrollback with `Ctrl+Shift+↑` / `↓`. Each line you press Enter on at the shell prompt is remembered, so this works in any shell without setup; lines typed inside programs like vim or ssh aren't marked
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
@@ -135,6 +135,7 @@ el-terminal --new-window                    # accepted; every launch is a new wi
 el-terminal --command 'htop'                # or -e 'htop'
 el-terminal --working-directory ~/src --command 'ls -la'
 el-terminal --profile dev                   # open a launch profile (name, any case)
+el-terminal --shortcuts                     # print your keyboard shortcuts
 ```
 
 Paths with spaces or Unicode work as normal arguments. For directories whose names start with `-`, use the equals form: `--working-directory=/-odd-name`.

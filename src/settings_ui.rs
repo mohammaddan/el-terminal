@@ -208,7 +208,7 @@ pub fn open_settings_dialog(
                     ),
                     row(
                         "Show shortcuts",
-                        Some("A short list in the first tab of the first window"),
+                        Some("A short list with the logo when the first window opens. Run el-terminal --shortcuts to see it any time."),
                         &shortcuts,
                     ),
                 ],

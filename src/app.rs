@@ -465,13 +465,6 @@ pub fn build_ui(app: &Application) {
     let saved = (state.settings.borrow().restore_session && only_window && !explicit_launch)
         .then(session::load)
         .flatten();
-    // The first pane gets its old output back: the shortcuts would only
-    // repeat what is already in it.
-    let first_pane_restored = saved
-        .as_ref()
-        .and_then(|saved| saved.tabs.first())
-        .and_then(|tab| tab.root.first_pane_output())
-        .is_some_and(|name| session::load_output(name).is_some());
     let restored = saved.is_some_and(|saved| restore_session(&state, &saved));
     if let Some(name) = launch_profile {
         // A profile replaces the first tab, not --command / --dir.
@@ -507,17 +500,20 @@ pub fn build_ui(app: &Application) {
     }
     if only_window && !explicit_launch && state.settings.borrow().show_shortcuts {
         // Still in the same main loop turn as the spawn, so this is on screen
-        // before anything the shell prints.
-        if let Some(pane) = state
-            .tabs
-            .borrow()
-            .first()
-            .and_then(|tab| tab.panes.first())
-        {
-            if !first_pane_restored {
-                pane.terminal
-                    .feed(welcome::text(&state.settings.borrow().shortcuts).as_bytes());
-            }
+        // before anything the shell prints, and under restored output.
+        if let Some(terminal) = active_terminal(&state) {
+            let split = state
+                .tabs
+                .borrow()
+                .get(state.active.get())
+                .is_some_and(|tab| tab.panes.len() > 1);
+            let width = if split {
+                welcome::SPLIT_WIDTH
+            } else {
+                welcome::DEFAULT_WIDTH
+            };
+            let list = welcome::text(&state.settings.borrow().shortcuts, width);
+            terminal_tab::show_shortcut_list(&terminal, list);
         }
     }
     state.window.present();

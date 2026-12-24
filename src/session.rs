@@ -85,14 +85,6 @@ impl Node {
         }
     }
 
-    /// Saved output file of the first pane (top left).
-    pub fn first_pane_output(&self) -> Option<&str> {
-        match self {
-            Node::Pane { output, .. } => output.as_deref(),
-            Node::Split { start, .. } => start.first_pane_output(),
-        }
-    }
-
     fn depth(&self) -> usize {
         match self {
             Node::Pane { .. } => 1,

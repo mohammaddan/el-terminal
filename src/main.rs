@@ -92,7 +92,21 @@ fn main() {
         None,
     );
 
+    app.add_main_option(
+        "shortcuts",
+        glib::Char::from(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Print the keyboard shortcuts",
+        None,
+    );
+
     app.connect_handle_local_options(|_, dict| {
+        if dict.contains("shortcuts") {
+            welcome::print(&settings::AppSettings::load().shortcuts);
+            return 0; // done, no window
+        }
+
         let mut opts = LaunchOptions::default();
 
         let dir_raw = lookup_filename_option(dict, "working-directory")

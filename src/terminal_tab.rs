@@ -416,6 +416,8 @@ struct CopyState {
     /// Latest OSC 52 text waiting on an open prompt. Newer writes replace it,
     /// so a chatty program shows one prompt, not a stack of them.
     osc52_pending: Option<String>,
+    /// Lines of the shortcut list shown in this pane.
+    shortcut_list: Vec<String>,
     /// Output from the last session shown at the top of this pane.
     restored: Option<String>,
 }
@@ -634,8 +636,11 @@ pub fn output_text(terminal: &Terminal) -> Option<String> {
     let start = (end - crate::session::OUTPUT_MAX_LINES as i64 + 1).max(0);
     let (text, _) =
         terminal.text_range_format(Format::Text, start, 0, end, terminal.column_count());
+    // The next start shows the list again.
+    let list = with_copy_state(terminal, |state| state.shortcut_list.clone());
+    let text = crate::welcome::remove_lines(text.as_deref().unwrap_or(""), &list);
     let text = crate::session::tail_output(
-        text.as_deref().unwrap_or(""),
+        &text,
         crate::session::OUTPUT_MAX_LINES,
         crate::session::OUTPUT_MAX_BYTES,
     );
@@ -660,6 +665,12 @@ pub fn scrollback_text(terminal: &Terminal) -> String {
     let (text, _) =
         terminal.text_range_format(Format::Text, start, 0, end, terminal.column_count());
     text.map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// Show the shortcut list in a new pane, before the shell's first prompt.
+pub fn show_shortcut_list(terminal: &Terminal, (text, lines): (String, Vec<String>)) {
+    terminal.feed(text.as_bytes());
+    with_copy_state(terminal, |state| state.shortcut_list = lines);
 }
 
 /// Put output saved by the last session back in a new pane, with a dim line
