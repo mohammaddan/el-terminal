@@ -3,7 +3,7 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
-## Unreleased
+## 1.20.1 - 2026-12-24
 
 ### Added
 - Releases include `el-terminal-nautilus`, which adds **Open in El-Terminal** to the Files menu.
