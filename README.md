@@ -141,7 +141,16 @@ Paths with spaces or Unicode work as normal arguments. For directories whose nam
 
 ## Install a release
 
-Each [release](https://github.com/mohammaddan/el-terminal/releases) has packages for Ubuntu 24.04 (`.deb`), Fedora 44 and later (`.rpm`) and Arch Linux (`.pkg.tar.zst`):
+On Ubuntu 24.04 and later, add the package repository once, and new versions arrive with your other updates:
+
+```bash
+sudo wget -qO /etc/apt/keyrings/el-terminal.asc https://mohammaddan.github.io/el-terminal/el-terminal.asc
+sudo wget -qO /etc/apt/sources.list.d/el-terminal.sources https://mohammaddan.github.io/el-terminal/el-terminal.sources
+sudo apt update
+sudo apt install el-terminal
+```
+
+Or download a package: each [release](https://github.com/mohammaddan/el-terminal/releases) has one for Ubuntu 24.04 (`.deb`), Fedora 44 and later (`.rpm`) and Arch Linux (`.pkg.tar.zst`):
 
 ```bash
 sudo apt install ./el-terminal_*_amd64.deb          # Ubuntu / Debian
