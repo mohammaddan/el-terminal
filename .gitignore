@@ -9,3 +9,6 @@ git-commit.md
 /packaging/arch/pkg/
 /packaging/arch/src/
 /packaging/arch/*.pkg.tar.*
+
+# The secret key that signs the apt repository. Never commit it.
+/el-terminal-apt-key.asc

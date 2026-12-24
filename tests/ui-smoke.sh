@@ -121,6 +121,9 @@ cat >"$WORK/config/el-terminal/settings.json" <<EOF
   "llm_model": "",
   "show_shortcuts": false,
   "restore_session": true,
+  "saved_commands": [
+    { "name": "Fill Me", "command": "echo {first=one}-{second} > $OUT/saved" }
+  ],
   "profiles": [
     {
       "name": "Smoke",
@@ -195,6 +198,12 @@ if [ -z "${UI_SMOKE_RELEASE:-}" ]; then
     pass "the next start mentions the crash"
 fi
 
+# Without a window manager, X leaves focus nowhere when a dialog closes.
+refocus() {
+    [ "$BACKEND" = x11 ] && xdotool windowfocus "$WINDOW"
+    sleep 0.3
+}
+
 if [ "$BACKEND" = x11 ]; then
     WINDOW=$(xdotool search --name El-Terminal | tail -1)
     [ -n "$WINDOW" ] || fail "no El-Terminal window"
@@ -230,6 +239,57 @@ type_line "\" > $OUT/copied"
 wait_for "$OUT/copied" 10 || fail "pasting the copy-mode text did not run"
 [ "$(cat "$OUT/copied")" = "COPY-ME-123" ] || fail "copy mode copied '$(cat "$OUT/copied")'"
 pass "copy mode copies the selected line"
+
+# 3b. Pasting several lines asks first; Escape pastes nothing.
+type_line "clear; printf 'echo line%s >>$OUT/pasted\\n' 1 2"
+sleep 0.5
+key ctrl+shift+x
+key H
+key V
+key j
+key y
+key ctrl+shift+v
+sleep 1
+key Escape
+sleep 0.5
+refocus
+type_line "echo cancelled >>$OUT/pasted"
+wait_for "$OUT/pasted" 10 || fail "the shell didn't answer after a cancelled paste"
+[ "$(cat "$OUT/pasted")" = cancelled ] || fail "a cancelled paste still ran: $(cat "$OUT/pasted")"
+key ctrl+shift+v
+sleep 1
+key Return
+sleep 0.5
+refocus
+key Return
+for ((i = 0; i < 100; i++)); do
+    grep -q line2 "$OUT/pasted" && break
+    sleep 0.1
+done
+[ "$(tr '\n' ' ' <"$OUT/pasted")" = "cancelled line1 line2 " ] ||
+    fail "pasting two lines gave: $(cat "$OUT/pasted")"
+pass "pasting several lines asks first"
+
+# 3c. A saved command asks for its blanks and waits at the prompt.
+key ctrl+shift+p
+type_text "fill me"
+key Return
+sleep 0.7
+type_text "two"
+key Return
+type_text "three"
+key Return
+sleep 0.7
+refocus
+[ -e "$OUT/saved" ] && fail "the saved command ran by itself"
+key Return
+wait_for "$OUT/saved" 10 || fail "the saved command wasn't at the prompt"
+[ "$(cat "$OUT/saved")" = two-three ] || fail "the saved command gave '$(cat "$OUT/saved")'"
+pass "a saved command is filled in and waits for Enter"
+
+# 3d. The shell loaded the hook that reports command results.
+[ -n "$(find "$WORK/cache/el-terminal/shell" -type f 2>/dev/null)" ] || fail "no shell hook was written"
+pass "the shell reports command results"
 
 # 4. Find in All Tabs: a match in another tab switches to it.
 key ctrl+shift+t

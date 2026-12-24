@@ -19,8 +19,10 @@
 //!   keeps its line's text and is found again by that text when it no longer
 //!   matches its row.
 
+use crate::shell_hooks::CommandResult;
 use crate::terminal_tab;
-use gtk4::gdk::{Key, ModifierType};
+use gtk4::cairo;
+use gtk4::gdk::{Key, ModifierType, RGBA};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{DrawingArea, EventControllerKey};
@@ -39,6 +41,9 @@ const CONTEXT_ROWS: i64 = 1;
 /// Space left at both ends of a separator, so it doesn't touch the divider
 /// between split panes.
 const LINE_INSET: f64 = 10.0;
+/// Size of a line's label against the row height, and the room before it.
+const LABEL_SCALE: f64 = 0.62;
+const LABEL_SPACE: f64 = 8.0;
 /// Longest wrapped command line followed back to its first row.
 const MAX_WRAPPED_ROWS: i64 = 100;
 /// Wait for a resize to settle this long before finding marks again, since
@@ -61,12 +66,29 @@ struct Mark {
     columns: i64,
     /// Rows of prompt above the command line (1 for a two-line prompt).
     prompt_rows: i64,
+    /// How the command ended, once it has.
+    result: Option<CommandResult>,
+    /// How the last command before the next mark ended: this one, or one typed
+    /// ahead while it ran, which has no mark.
+    closing: Option<CommandResult>,
 }
 
 impl Mark {
     /// First row of the prompt this command was typed at.
     fn top(&self) -> i64 {
         self.row - self.prompt_rows
+    }
+
+    fn failed(&self) -> bool {
+        self.result.is_some_and(|result| result.failed())
+    }
+
+    fn finish(&mut self, result: CommandResult) {
+        // A bare time can come just before the first status.
+        if self.result.is_none_or(|old| old.status.is_none()) {
+            self.result = Some(result);
+        }
+        self.closing = Some(result);
     }
 }
 
@@ -85,10 +107,24 @@ struct PaneMarks {
     settling: Option<String>,
     /// Overlay that draws the separators, and where (pixels from its top).
     area: glib::WeakRef<DrawingArea>,
-    lines: Rc<RefCell<Vec<i32>>>,
+    lines: Rc<RefCell<Vec<Line>>>,
+    /// The shell reports how its commands end.
+    reports: bool,
     reanchor_timer: Option<glib::SourceId>,
     /// Absolute row last right-clicked, for the context menu's actions.
     clicked_row: Option<i64>,
+}
+
+/// A separator to draw, and what it says about the command above it.
+#[derive(Clone, Debug, PartialEq)]
+struct Line {
+    /// Pixels from the top of the overlay.
+    y: i32,
+    failed: bool,
+    /// Time and exit status; empty when there is nothing to say.
+    label: String,
+    /// The label sits in a blank row of its own, not over the output's end.
+    in_gap: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +138,7 @@ struct Entered {
 
 thread_local! {
     static SEPARATORS: Cell<bool> = const { Cell::new(true) };
+    static RESULTS: Cell<bool> = const { Cell::new(true) };
     static MARKS: RefCell<HashMap<usize, PaneMarks>> = RefCell::new(HashMap::new());
 }
 
@@ -180,6 +217,35 @@ pub fn clicked_command(terminal: &Terminal, max_chars: usize) -> Option<(String,
     command_at(terminal, Some(row), max_chars)
 }
 
+/// Like `last_command`, for the newest command that failed.
+pub fn failed_command(terminal: &Terminal, max_chars: usize) -> Option<(String, String)> {
+    let row = with_marks(terminal, |pane| {
+        let failed = pane.marks.iter().rfind(|mark| mark.failed())?;
+        Some(failed.row)
+    })?;
+    command_at(terminal, Some(row), max_chars)
+}
+
+/// A command ended: the newest one marked, or one typed ahead after it.
+pub fn finish(terminal: &Terminal, result: CommandResult) {
+    let changed = with_marks(terminal, |pane| {
+        // Where the shell reports results, a bare time only repeats one, and
+        // could come late enough to land on the next command.
+        pane.reports |= result.status.is_some();
+        if pane.reports && result.status.is_none() {
+            return false;
+        }
+        let Some(mark) = pane.marks.last_mut() else {
+            return false;
+        };
+        mark.finish(result);
+        true
+    });
+    if changed {
+        refresh(terminal);
+    }
+}
+
 /// Remember which row a right-click at `y` (pixels from the terminal's top) hit.
 pub fn remember_click(terminal: &Terminal, y: f64) {
     let Some(adjustment) = terminal.vadjustment() else {
@@ -248,6 +314,13 @@ pub fn set_separators(enabled: bool) {
     crate::pty_bridge::set_prompt_gaps(enabled);
 }
 
+/// Turn the command times and results on or off, for the lines and for the
+/// shells started from now on.
+pub fn set_results(enabled: bool) {
+    RESULTS.with(|r| r.set(enabled));
+    crate::shell_hooks::set_enabled(enabled);
+}
+
 /// The click-through layer that draws this pane's separators, to be put over
 /// the terminal.
 pub fn separator_layer(terminal: &Terminal) -> DrawingArea {
@@ -258,19 +331,53 @@ pub fn separator_layer(terminal: &Terminal) -> DrawingArea {
         pane.area = area.downgrade();
         pane.lines.clone()
     });
+    let weak = terminal.downgrade();
     area.set_draw_func(move |area, cr, width, _height| {
-        let color = area.color();
-        cr.set_source_rgba(
-            color.red().into(),
-            color.green().into(),
-            color.blue().into(),
-            color.alpha().into(),
+        let Some(terminal) = weak.upgrade() else {
+            return;
+        };
+        let plain = area.color();
+        let failed = named_color(area, "danger").unwrap_or(plain);
+        let muted = named_color(area, "fg_muted").unwrap_or(plain);
+        let set_color = |color: &RGBA| {
+            cr.set_source_rgba(
+                color.red().into(),
+                color.green().into(),
+                color.blue().into(),
+                color.alpha().into(),
+            );
+        };
+        let row_height = terminal.char_height() as f64;
+        let family = terminal.font().and_then(|font| font.family());
+        cr.select_font_face(
+            family.as_deref().unwrap_or("monospace"),
+            cairo::FontSlant::Normal,
+            cairo::FontWeight::Normal,
         );
-        for &y in lines.borrow().iter() {
-            let length = (f64::from(width) - 2.0 * LINE_INSET).max(0.0);
-            cr.rectangle(LINE_INSET, y.into(), length, 1.0);
+        cr.set_font_size(row_height * LABEL_SCALE);
+        let right = f64::from(width) - LINE_INSET;
+        for line in lines.borrow().iter() {
+            let y = f64::from(line.y);
+            let mut end = right;
+            if !line.label.is_empty() {
+                if let Ok(extents) = cr.text_extents(&line.label) {
+                    let x = right - extents.x_advance();
+                    let baseline = if line.in_gap {
+                        // Centered on the line, which stops before it.
+                        end = x - LABEL_SPACE;
+                        y + 0.5 - extents.y_bearing() / 2.0
+                    } else {
+                        y - row_height * 0.25
+                    };
+                    set_color(if line.failed { &failed } else { &muted });
+                    cr.move_to(x, baseline);
+                    let _ = cr.show_text(&line.label);
+                }
+            }
+            set_color(if line.failed { &failed } else { &plain });
+            cr.rectangle(LINE_INSET, y, (end - LINE_INSET).max(0.0), 1.0);
+            let _ = cr.fill();
         }
-        let _ = cr.fill();
     });
     let weak = terminal.downgrade();
     area.connect_resize(move |_, _, _| {
@@ -279,6 +386,12 @@ pub fn separator_layer(terminal: &Terminal) -> DrawingArea {
         }
     });
     area
+}
+
+/// A color the theme defines by name.
+#[allow(deprecated)] // GTK has no newer way to read one.
+fn named_color(widget: &DrawingArea, name: &str) -> Option<RGBA> {
+    widget.style_context().lookup_color(name)
 }
 
 /// Bring the offset and the separators up to date with the terminal. Redraws
@@ -345,14 +458,14 @@ fn schedule_reanchor(terminal: &Terminal) {
     }
 }
 
-/// Pixel rows, within `area`, of the lines above the command lines in view:
-/// the marked ones plus the prompt being typed at.
+/// The lines above the command lines in view, within `area`: the marked ones
+/// plus the prompt being typed at. Each tells how the command before it ended.
 fn separator_positions(
     terminal: &Terminal,
     pane: &PaneMarks,
     area: &DrawingArea,
     at_prompt: bool,
-) -> Vec<i32> {
+) -> Vec<Line> {
     let Some(adjustment) = terminal.vadjustment() else {
         return Vec::new();
     };
@@ -383,6 +496,7 @@ fn separator_positions(
     }
     let top = pane.offset as f64 + adjustment.value();
     let height = terminal.char_height() as f64;
+    let results = RESULTS.with(Cell::get);
     rows.into_iter()
         // Nothing in view above the top row to separate it from.
         .filter(|&row| row as f64 > top)
@@ -390,9 +504,33 @@ fn separator_positions(
             // A blank row above the prompt becomes the line's margins.
             let gap = row_text(terminal, row - 1).trim().is_empty();
             let line = row as f64 - top - if gap { 0.5 } else { 0.0 };
-            (f64::from(origin.y()) + line * height).round() as i32
+            let y = (f64::from(origin.y()) + line * height).round() as i32;
+            // It may have scrolled out of view, so look at every mark.
+            let ended = pane.marks.iter().rfind(|mark| mark.row < row);
+            let result = ended.and_then(|mark| mark.closing).filter(|_| results);
+            let mut label = result.map(|result| result.label()).unwrap_or_default();
+            if !gap && !row_end_is_blank(terminal, row - 1, label.chars().count() as i64 + 2) {
+                label.clear();
+            }
+            Line {
+                y,
+                failed: result.is_some_and(|result| result.failed()),
+                label,
+                in_gap: gap,
+            }
         })
         .collect()
+}
+
+/// Whether the last `cells` cells of a row show nothing.
+fn row_end_is_blank(terminal: &Terminal, row: i64, cells: i64) -> bool {
+    let columns = terminal.column_count();
+    let from = columns - cells;
+    if from <= 0 {
+        return false;
+    }
+    let (text, _) = terminal.text_range_format(Format::Text, row, from, row, columns);
+    text.is_none_or(|text| text.trim().is_empty())
 }
 
 /// First row of the wrapped line that `row` is part of.
@@ -428,6 +566,15 @@ fn looks_like_continuation(text: &str) -> bool {
 
 /// Scroll to the previous or next command line. False when there is none.
 pub fn jump(terminal: &Terminal, direction: Direction) -> bool {
+    jump_among(terminal, direction, |_| true)
+}
+
+/// Scroll up to the nearest command that failed. False when there is none.
+pub fn jump_to_failure(terminal: &Terminal) -> bool {
+    jump_among(terminal, Direction::Previous, Mark::failed)
+}
+
+fn jump_among(terminal: &Terminal, direction: Direction, wanted: impl Fn(&Mark) -> bool) -> bool {
     let Some(adjustment) = terminal.vadjustment() else {
         return false;
     };
@@ -448,6 +595,7 @@ pub fn jump(terminal: &Terminal, direction: Direction) -> bool {
         }
         pane.marks
             .iter()
+            .filter(|mark| wanted(mark))
             .map(|mark| mark.top() - pane.offset)
             .collect::<Vec<_>>()
     });
@@ -503,6 +651,8 @@ pub fn record(terminal: &Terminal) {
             text,
             columns,
             prompt_rows,
+            result: None,
+            closing: None,
         });
         if pane.marks.len() > MAX_MARKS {
             let extra = pane.marks.len() - MAX_MARKS;
@@ -672,6 +822,8 @@ mod tests {
             text: text.to_string(),
             columns: 80,
             prompt_rows: 0,
+            result: None,
+            closing: None,
         }
     }
 
@@ -685,6 +837,34 @@ mod tests {
         assert_eq!(jump_target(&tops, 9, 200, Direction::Next), Some(49));
         assert_eq!(jump_target(&tops, 89, 200, Direction::Next), Some(200));
         assert_eq!(jump_target(&tops, 200, 200, Direction::Next), None);
+    }
+
+    #[test]
+    fn a_status_replaces_a_bare_time() {
+        let result = |status| CommandResult {
+            status,
+            duration: Duration::from_secs(3),
+        };
+        let mut mark = mark(0, "$ make");
+        mark.finish(result(None));
+        assert!(!mark.failed());
+        mark.finish(result(Some(2)));
+        assert!(mark.failed());
+        mark.finish(result(Some(0)));
+        assert!(mark.failed(), "a later command changed it");
+    }
+
+    #[test]
+    fn a_command_typed_ahead_changes_the_line_but_not_the_mark() {
+        let result = |status| CommandResult {
+            status: Some(status),
+            duration: Duration::from_secs(3),
+        };
+        let mut mark = mark(0, "$ make");
+        mark.finish(result(0));
+        mark.finish(result(2));
+        assert!(!mark.failed());
+        assert_eq!(mark.closing, Some(result(2)));
     }
 
     #[test]
@@ -753,6 +933,8 @@ mod tests {
             text: "$ echo aaaa".to_string(),
             columns: 11,
             prompt_rows: 0,
+            result: None,
+            closing: None,
         };
         assert!(same_line("$ echo aaaabbbb", 40, &full));
         assert!(!same_line("$ echo aaaabbbb", 40, &mark(0, "$ echo aaaa")));

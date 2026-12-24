@@ -7,6 +7,7 @@ use crate::settings::{
     FONT_SIZE_MIN, NOTIFY_AFTER_SECS_MAX,
 };
 use crate::shortcuts;
+use crate::snippets::SavedCommand;
 use crate::theme_editor::ThemeEditor;
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
@@ -50,13 +51,27 @@ pub fn open_settings_dialog(
     let theme_label_list = theme_labels();
     let theme_label_refs: Vec<&str> = theme_label_list.iter().map(String::as_str).collect();
     let theme_dropdown = DropDown::from_strings(&theme_label_refs);
-    let theme_idx = theme_id_list
-        .iter()
-        .position(|id| id == &current.theme)
-        .unwrap_or(0) as u32;
-    theme_dropdown.set_selected(theme_idx);
-    wire_theme_dropdown_wheel(&theme_dropdown);
-    wire_theme_dropdown_scroll_to_active(&theme_dropdown);
+    let light_dropdown = DropDown::from_strings(&theme_label_refs);
+    for (dropdown, theme) in [
+        (&theme_dropdown, &current.theme),
+        (&light_dropdown, &current.light_theme),
+    ] {
+        let index = theme_id_list.iter().position(|id| id == theme).unwrap_or(0);
+        dropdown.set_selected(index as u32);
+        wire_theme_dropdown_wheel(dropdown);
+        wire_theme_dropdown_scroll_to_active(dropdown);
+    }
+    let follow = switch(current.follow_system);
+    // Which of the two themes the color rows show, and the other one's colors.
+    let editing_light = Rc::new(Cell::new(current.uses_light_theme()));
+    let editing = DropDown::from_strings(&["Dark theme", "Light theme"]);
+    editing.set_selected(u32::from(editing_light.get()));
+    let (edited, other) = if editing_light.get() {
+        (&current.light_style, &current.style)
+    } else {
+        (&current.style, &current.light_style)
+    };
+    let other_style = Rc::new(RefCell::new(other.clone()));
 
     let font_family = Rc::new(RefCell::new(current.font_family.clone()));
     let font_button = font_picker(&dialog, &font_family);
@@ -68,23 +83,39 @@ pub fn open_settings_dialog(
     let previous = current.clone();
     let on_preview = Rc::new(on_preview);
     let (colors, color_widgets) = ThemeEditor::build(
-        &current.style,
-        &current.theme,
+        edited,
+        if editing_light.get() {
+            &current.light_theme
+        } else {
+            &current.theme
+        },
         clone!(
             #[strong]
             previous,
             #[strong]
             on_preview,
-            #[weak]
-            theme_dropdown,
             move |style| {
+                // Show the theme being edited, whatever the desktop's mode.
                 let mut settings = previous.clone();
-                settings.theme = selected_theme(&theme_dropdown);
+                settings.follow_system = false;
                 settings.style = style.clone();
                 on_preview(settings);
             }
         ),
     );
+    let light_row = row(
+        "Light theme",
+        Some("Used while the desktop is in light mode"),
+        &light_dropdown,
+    );
+    let editing_row = row(
+        "Show and edit",
+        Some("The theme shown now, whose colors are below"),
+        &editing,
+    );
+    for row in [&light_row, &editing_row] {
+        row.set_visible(current.follow_system);
+    }
     let mut appearance = vec![group(
         None,
         &[
@@ -93,6 +124,13 @@ pub fn open_settings_dialog(
                 Some("Colors of the window and the terminal"),
                 &theme_dropdown,
             ),
+            row(
+                "Follow light and dark mode",
+                Some("Switch to a second theme while the desktop is in light mode"),
+                &follow,
+            ),
+            light_row.clone(),
+            editing_row.clone(),
             row(
                 "Font",
                 Some("Monospace fonts installed on this computer"),
@@ -110,6 +148,13 @@ pub fn open_settings_dialog(
 
     // Terminal
     let separators = switch(current.prompt_separators);
+    let results = switch(current.command_results);
+    results.set_sensitive(current.prompt_separators);
+    separators.connect_active_notify(clone!(
+        #[weak]
+        results,
+        move |switch| results.set_sensitive(switch.is_active())
+    ));
     let restore = switch(current.restore_session);
     let restore_output = switch(current.restore_output);
     restore_output.set_sensitive(current.restore_session);
@@ -119,6 +164,7 @@ pub fn open_settings_dialog(
         move |switch| restore_output.set_sensitive(switch.is_active())
     ));
     let shortcuts = switch(current.show_shortcuts);
+    let confirm_paste = switch(current.confirm_paste);
     let osc52_labels: Vec<&str> = ClipboardWrite::ALL.iter().map(|c| c.label()).collect();
     let osc52_dropdown = DropDown::from_strings(&osc52_labels);
     let osc52_index = ClipboardWrite::ALL
@@ -134,11 +180,18 @@ pub fn open_settings_dialog(
         &[
             group(
                 None,
-                &[row(
-                    "Line between commands",
-                    Some("A thin line above each prompt"),
-                    &separators,
-                )],
+                &[
+                    row(
+                        "Line between commands",
+                        Some("A thin line above each prompt"),
+                        &separators,
+                    ),
+                    row(
+                        "Command time and result",
+                        Some("Shows on that line how long the command took, and turns it red if it failed. New bash, zsh and fish panes load a small hook for this; your shell's files aren't changed."),
+                        &results,
+                    ),
+                ],
             ),
             group(
                 Some("Startup"),
@@ -162,11 +215,18 @@ pub fn open_settings_dialog(
             ),
             group(
                 Some("Clipboard"),
-                &[row(
-                    "Programs copying",
-                    Some("When a program sets your clipboard itself (OSC 52), e.g. vim or tmux over SSH. Your own Ctrl+Shift+C is never blocked."),
-                    &osc52_dropdown,
-                )],
+                &[
+                    row(
+                        "Ask before risky pastes",
+                        Some("Show the text first when it has several lines, sudo, or hidden characters. Full-screen programs such as vim are left alone."),
+                        &confirm_paste,
+                    ),
+                    row(
+                        "Programs copying",
+                        Some("When a program sets your clipboard itself (OSC 52), e.g. vim or tmux over SSH. Your own Ctrl+Shift+C is never blocked."),
+                        &osc52_dropdown,
+                    ),
+                ],
             ),
         ],
     );
@@ -220,6 +280,10 @@ pub fn open_settings_dialog(
     // Profiles
     let (profiles, profiles_content) = ProfilesPage::build(&dialog, &current.profiles, &keyboard);
     add_page(&pages, "profiles", "Profiles", &profiles_content);
+
+    // Saved commands
+    let (saved, saved_content) = SavedCommandsPage::build(&current.saved_commands);
+    add_page(&pages, "commands", "Saved Commands", &saved_content);
 
     // Ask AI
     let endpoint_entry = entry(&current.llm_endpoint, "https://api.openai.com/v1");
@@ -296,10 +360,62 @@ pub fn open_settings_dialog(
 
     // Connect after set_selected so the initial value does not fire a preview.
     // A new theme starts over from its own colors.
-    theme_dropdown.connect_selected_notify(clone!(
+    // Picking a theme shows it, so its slot becomes the one being edited.
+    let edit_slot = Rc::new(clone!(
         #[strong]
         colors,
-        move |dropdown| colors.load_theme(&selected_theme(dropdown))
+        #[strong]
+        editing_light,
+        #[strong]
+        other_style,
+        #[weak]
+        theme_dropdown,
+        #[weak]
+        light_dropdown,
+        move |light: bool| {
+            if editing_light.replace(light) == light {
+                return;
+            }
+            let style = other_style.replace(colors.style());
+            let dropdown = if light {
+                &light_dropdown
+            } else {
+                &theme_dropdown
+            };
+            colors.load_style(&selected_theme(dropdown), &style);
+        }
+    ));
+    for (dropdown, light) in [(&theme_dropdown, false), (&light_dropdown, true)] {
+        dropdown.connect_selected_notify(clone!(
+            #[strong]
+            colors,
+            #[weak]
+            editing,
+            move |dropdown| {
+                editing.set_selected(u32::from(light));
+                colors.load_theme(&selected_theme(dropdown));
+            }
+        ));
+    }
+    editing.connect_selected_notify(clone!(
+        #[strong]
+        edit_slot,
+        move |editing| edit_slot(editing.selected() == 1)
+    ));
+    follow.connect_active_notify(clone!(
+        #[weak]
+        light_row,
+        #[weak]
+        editing_row,
+        #[weak]
+        editing,
+        move |follow| {
+            light_row.set_visible(follow.is_active());
+            editing_row.set_visible(follow.is_active());
+            if !follow.is_active() {
+                editing.set_selected(0);
+            }
+        }
     ));
 
     // Closing any other way than Save puts the old theme back.
@@ -346,7 +462,15 @@ pub fn open_settings_dialog(
         move |_| {
             let mut settings = previous.clone();
             settings.theme = selected_theme(&theme_dropdown);
-            settings.style = colors.style();
+            settings.light_theme = selected_theme(&light_dropdown);
+            settings.follow_system = follow.is_active();
+            let (style, light_style) = if editing_light.get() {
+                (other_style.borrow().clone(), colors.style())
+            } else {
+                (colors.style(), other_style.borrow().clone())
+            };
+            settings.style = style;
+            settings.light_style = light_style;
             settings.font_size = size_spin.value() as u32;
             settings.font_family = font_family.borrow().clone();
             settings.llm_endpoint = endpoint_entry.text().to_string();
@@ -361,8 +485,11 @@ pub fn open_settings_dialog(
             settings.notify_bell = bell.is_active();
             settings.show_shortcuts = shortcuts.is_active();
             settings.prompt_separators = separators.is_active();
+            settings.command_results = results.is_active();
             settings.shortcuts = keyboard.overrides();
             settings.profiles = profiles.profiles();
+            settings.saved_commands = saved.commands();
+            settings.confirm_paste = confirm_paste.is_active();
             // A key a window action uses opens that action, not the profile.
             for profile in &mut settings.profiles {
                 if shortcuts::conflict("", &profile.shortcut, &settings.shortcuts).is_some() {
@@ -784,6 +911,92 @@ impl ShortcutButton {
             self.button.set_label(&shortcuts::label(&accel));
             self.button.remove_css_class("unset");
         }
+    }
+}
+
+/// The Saved Commands page: a card per command, and a button to add one.
+struct SavedCommandsPage {
+    list: GtkBox,
+    /// Each card with its name and command.
+    cards: RefCell<Vec<(Widget, Entry, Entry)>>,
+}
+
+impl SavedCommandsPage {
+    fn build(current: &[SavedCommand]) -> (Rc<Self>, Vec<Widget>) {
+        let page = Rc::new(Self {
+            list: GtkBox::new(Orientation::Vertical, 18),
+            cards: RefCell::new(Vec::new()),
+        });
+        for saved in current {
+            page.add(saved);
+        }
+        let add = Button::with_label("Add Command");
+        add.add_css_class("settings-btn");
+        add.set_halign(Align::Start);
+        add.connect_clicked(clone!(
+            #[strong]
+            page,
+            move |_| {
+                page.add(&SavedCommand::default()).grab_focus();
+            }
+        ));
+        let content = vec![
+            hint("Pick a saved command in the command palette to put it at the prompt; it never runs by itself. Write {host} for a blank to fill in, or {port=22} to start with a value. Put spaces inside other braces, as in awk '{ print }'."),
+            page.list.clone().upcast(),
+            add.upcast(),
+        ];
+        (page, content)
+    }
+
+    /// Append a card; returns its name field.
+    fn add(self: &Rc<Self>, saved: &SavedCommand) -> Entry {
+        let name = entry(&saved.name, "Container logs");
+        let command = entry(
+            &saved.command,
+            "docker logs -f --tail {lines=100} {container}",
+        );
+        let remove = Button::with_label("Remove Command");
+        remove.add_css_class("settings-btn");
+        remove.set_halign(Align::End);
+        let buttons = GtkBox::new(Orientation::Vertical, 0);
+        buttons.add_css_class("settings-row");
+        buttons.append(&remove);
+        let widget = group(
+            None,
+            &[
+                stacked_row("Name", None, &name),
+                stacked_row("Command", None, &command),
+                buttons.upcast(),
+            ],
+        );
+        self.list.append(&widget);
+        remove.connect_clicked(clone!(
+            #[weak(rename_to = page)]
+            self,
+            #[weak]
+            widget,
+            move |_| {
+                page.list.remove(&widget);
+                page.cards
+                    .borrow_mut()
+                    .retain(|(card, _, _)| *card != widget);
+            }
+        ));
+        self.cards
+            .borrow_mut()
+            .push((widget, name.clone(), command));
+        name
+    }
+
+    fn commands(&self) -> Vec<SavedCommand> {
+        self.cards
+            .borrow()
+            .iter()
+            .map(|(_, name, command)| SavedCommand {
+                name: name.text().to_string(),
+                command: command.text().to_string(),
+            })
+            .collect()
     }
 }
 

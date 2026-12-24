@@ -1,5 +1,6 @@
 use crate::pty_bridge::{BridgeEvent, FinishedCommand};
 use crate::settings::{AppSettings, ClipboardWrite, ThemeStyle};
+use crate::shell_hooks::CommandResult;
 use crate::terminal_links;
 use gtk4::gdk::prelude::DisplayExt;
 use gtk4::gdk::{ButtonEvent, EventType, RGBA};
@@ -44,16 +45,17 @@ pub fn create_terminal_with(settings: &AppSettings, spawn: SpawnOpts) -> (Termin
     terminal.set_size_request(0, 0);
     terminal.set_scrollback_lines(10_000);
     terminal.set_mouse_autohide(true);
-    terminal_links::setup(&terminal, &settings.style.accent_blue);
+    terminal_links::setup(&terminal, &settings.active_style().accent_blue);
     terminal.set_cursor_blink_mode(vte4::CursorBlinkMode::On);
     terminal.set_clear_background(false);
     let node = wrap_with_scrollbar(&terminal);
 
     apply_font(&terminal, settings);
-    apply_palette(&terminal, &settings.style);
+    apply_palette(&terminal, settings.active_style());
     install_copy_handlers(&terminal);
     install_resize_watch(&terminal);
     install_file_drop(&terminal);
+    crate::paste::install(&terminal);
     crate::prompt_marks::install(&terminal);
     spawn_shell(&terminal, &spawn);
     (terminal, node.upcast())
@@ -272,8 +274,8 @@ fn install_file_drop(terminal: &Terminal) {
         if text.is_empty() {
             return false;
         }
-        terminal.paste_text(&text);
         terminal.grab_focus();
+        crate::paste::paste_text(&terminal, &text);
         true
     });
     terminal.add_controller(target);
@@ -381,10 +383,6 @@ pub fn copy_selection(terminal: &Terminal) {
     }
 }
 
-pub fn paste_clipboard(terminal: &Terminal) {
-    terminal.paste_clipboard();
-}
-
 /// Paste text into the PTY without a trailing newline (user confirms with Enter).
 pub fn feed_text(terminal: &Terminal, text: &str) {
     terminal.feed_child(text.as_bytes());
@@ -485,7 +483,16 @@ fn deliver_events(sink: u64) {
                 offer_program_clipboard(&terminal, text);
             }
             BridgeEvent::Clipboard(_) => {}
-            BridgeEvent::CommandFinished(done) => notify_command_finished(&terminal, &done),
+            BridgeEvent::CommandFinished(done) => {
+                // Shells without the hook still get the time.
+                let result = CommandResult {
+                    status: None,
+                    duration: done.duration,
+                };
+                crate::prompt_marks::finish(&terminal, result);
+                notify_command_finished(&terminal, &done);
+            }
+            BridgeEvent::CommandResult(result) => crate::prompt_marks::finish(&terminal, result),
         }
     }
 }
@@ -493,12 +500,13 @@ fn deliver_events(sink: u64) {
 /// What is stored for live terminals, for leak tests: bridges, event
 /// queues, copy state, and prompt marks.
 #[cfg(test)]
-fn registry_sizes() -> [usize; 4] {
+fn registry_sizes() -> [usize; 5] {
     [
         BRIDGES.with(|m| m.borrow().len()),
         EVENT_SINKS.with(|m| m.borrow().len()),
         COPY_STATE.with(|m| m.borrow().len()),
         crate::prompt_marks::pane_count(),
+        crate::paste::trusted_count(),
     ]
 }
 
@@ -1272,7 +1280,7 @@ mod tests {
                     .all(|&p| process_state(p) == Some('S'))));
                 let after_open = registry_sizes();
                 assert!(
-                    after_open.iter().zip(before).all(|(a, b)| *a == b + 2),
+                    after_open[..4].iter().zip(before).all(|(a, b)| *a == b + 2),
                     "{after_open:?}"
                 );
 

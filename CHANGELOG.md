@@ -3,6 +3,17 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
+## Unreleased
+
+### Added
+- **Command time and result**: the line below a command shows how long it took (from one second) and turns red with the exit status if it failed. The command palette has **Go to Previous Failed Command** and **Explain Last Failed Command**; give them shortcuts in **Settings → Keyboard**. New bash, zsh and fish panes load a small hook for this, without changing your shell's files. Turn it off in **Settings → Terminal → Command time and result**.
+- **Paste protection**: pasting several lines, `sudo`, or hidden characters first shows the text and asks. When broadcasting, it says how many panes will get it. Turn it off in **Settings → Terminal → Ask before risky pastes**.
+- **Saved commands** (**Settings → Saved Commands**): name a command such as `ssh -p {port=22} {user}@{host}`, pick it in the command palette, and fill in the blanks. It waits at the prompt until you press Enter.
+- **Follow light and dark mode** (**Settings → Appearance**): choose a second theme for when your desktop is in light mode.
+
+### Fixed
+- Command palette: pressing Enter right after typing could run the action selected before.
+
 ## 1.20.1 - 2026-12-24
 
 ### Added

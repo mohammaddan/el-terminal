@@ -6,6 +6,7 @@
 use crate::alt_screen::AltScreen;
 use crate::osc52::Osc52Sniffer;
 use crate::prompt_gap::PromptGap;
+use crate::shell_hooks::{CommandResult, ResultSniffer};
 use gtk4::gio;
 use gtk4::glib;
 use std::io;
@@ -58,6 +59,8 @@ pub enum BridgeEvent {
     Clipboard(String),
     /// A command the shell ran in the foreground has finished.
     CommandFinished(FinishedCommand),
+    /// The shell's hook reported how a command ended.
+    CommandResult(CommandResult),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -422,6 +425,7 @@ fn run_bridge(
     let mut to_vte = Queue::default();
     let mut to_shell = Queue::default();
     let mut osc = Osc52Sniffer::default();
+    let mut results = ResultSniffer::default();
     let mut gap = PromptGap::default();
     let mut screen = AltScreen::default();
     let mut last_winsize = (0u16, 0u16);
@@ -539,6 +543,9 @@ fn run_bridge(
                     Ok(n) => {
                         for text in osc.push(&scratch[..n]) {
                             on_event(BridgeEvent::Clipboard(text));
+                        }
+                        for result in results.push(&scratch[..n], Instant::now()) {
+                            on_event(BridgeEvent::CommandResult(result));
                         }
                         screen.push(&scratch[..n]);
                         alt_screen.store(screen.active(), Ordering::Relaxed);
@@ -755,6 +762,8 @@ fn spawn_child(
     let mut cmd = Command::new(shell);
     if let Some(command) = command {
         cmd.arg("-c").arg(command);
+    } else {
+        crate::shell_hooks::add_to(&mut cmd, shell);
     }
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);

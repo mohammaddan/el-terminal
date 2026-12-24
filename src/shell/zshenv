@@ -1,0 +1,27 @@
+# Loaded by El-Terminal in the shells it starts: ZDOTDIR points here just long
+# enough to run this. It puts your own setup back first, then reports when a
+# command starts and how it ended, so the line under a command can show its
+# time and result. Turn it off in Settings → Terminal → Command time and result.
+if [[ -n ${EL_TERMINAL_ZDOTDIR+x} ]]; then
+    export ZDOTDIR=$EL_TERMINAL_ZDOTDIR
+    unset EL_TERMINAL_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+[[ -r ${ZDOTDIR-$HOME}/.zshenv ]] && builtin source ${ZDOTDIR-$HOME}/.zshenv
+
+if [[ -o interactive ]]; then
+    __el_terminal_start() {
+        typeset -g __el_ran=1
+        builtin printf '\e]133;C;aid=el-terminal\a'
+    }
+    __el_terminal_done() {
+        local el_status=$?
+        [[ -n $__el_ran ]] && builtin printf '\e]133;D;%s;aid=el-terminal\a' $el_status
+        typeset -g __el_ran=
+        return $el_status
+    }
+    typeset -ga preexec_functions precmd_functions
+    preexec_functions+=(__el_terminal_start)
+    precmd_functions=(__el_terminal_done $precmd_functions)
+fi

@@ -23,6 +23,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Broadcast input (`Ctrl+Shift+B`): what you type or paste in one pane goes to every pane in the tab, e.g. to run the same commands on several servers. The panes get an amber frame, and a **Broadcasting** button in the title bar turns it off
 - Quick select (`Ctrl+Shift+Space`): letter labels over the URLs, file paths, git hashes and IP addresses on screen; type one to copy it, or type it in capitals to paste it at the prompt
 - Command palette (`Ctrl+Shift+P`): search every action by name and see its shortcut
+- Saved commands (**Settings → Saved Commands**): give a command a name and pick it in the command palette. `{host}` is a blank to fill in and `{port=22}` one that starts with a value. The result is put at the prompt and never runs by itself; the shell's own braces (`${VAR}`, `{a,b}`, `{1..3}`) are left alone
 - Idle panes don't wake the CPU: nothing polls while the shell sits at a prompt
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
 - Find in all tabs (`Ctrl+Shift+H`): one search over the scrollback of every pane in the window; pick a line to go to its tab and pane, with the scrollback search on that match
@@ -30,12 +31,15 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Right-click context menu: Copy, Paste, Select All, Find, Copy Command Output, Explain with Ask (both for the command you right-clicked), New Tab, Reopen Closed Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Maximize Pane, Close Pane, Focus Left/Right/Up/Down
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
+- Paste protection: pasting several lines, `sudo`, or hidden characters shows the text first and asks, whether you paste with the keyboard, the middle mouse button or by dropping text. Full-screen programs such as vim are left alone. **Settings → Terminal → Ask before risky pastes** turns it off
 - A thin line above each prompt separates one command and its output from the next (**Settings → Terminal**). In zsh it gets a blank row to itself, and goes above the first line of a two-line prompt; in other shells it does too if your prompt starts with a blank line
+- Command time and result: that line shows how long the command took (from one second), and turns red with the exit status if it failed. **Go to Previous Failed Command** and **Explain Last Failed Command** are in the command palette. New bash, zsh and fish panes load a small hook for this, kept in `~/.cache/el-terminal/shell/`; your shell's files aren't changed. Other shells show the time only, and commands inside an SSH session aren't reported
 - The first tab of the first window opens with a short list of your current shortcuts (**Settings → Terminal → Startup** turns it off)
 - Jump between earlier commands in the scrollback with `Ctrl+Shift+↑` / `↓`. Each line you press Enter on at the shell prompt is remembered, so this works in any shell without setup; lines typed inside programs like vim or ssh aren't marked
 
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
 - Theme presets: Glass Dark, Nord, Solarized Dark, Light and many base16 themes
+- **Appearance → Follow light and dark mode** (off by default): uses a second theme while the desktop is in light mode, switching by itself. It asks the desktop portal, so it works on GNOME, KDE, and niri or Sway with a portal that has the setting
 - **Appearance → Terminal colors / Window colors**: change any of the theme's colors (terminal text and background, the 16-color palette, interface text, accent, links, warnings, errors, window background). Changes preview live and are kept with your settings; **Reset Colors to Theme** goes back, and choosing another theme starts over from its colors
 - **Custom themes**: put a JSON file in `~/.config/el-terminal/themes/`, starting from a copy of one in [`themes/`](themes). `pane_separator` and `prompt_separator` color the line between panes and the line between commands; without them, both are a shade of `fg_primary`
 - **Keyboard**: change the shortcut of any window action. Click a shortcut and press the new keys (they must include Ctrl, Alt or Super); Backspace turns it off, Escape cancels. A key already in use moves to the new action, and the page says which one lost it. The command palette and menus show your keys. Zoom and prompt jumps stay fixed
@@ -215,7 +219,7 @@ as a direct argv list (safe for spaces, Unicode, and shell-special characters).
 
 ### UI smoke test
 
-`tests/ui-smoke.sh` drives a real window in a throwaway home folder and checks the results through files the shells write: a crash report, a three-pane profile, typing, copy mode, Find in All Tabs and saving the session. CI runs it with bash, zsh and fish, inside an ssh login, and under both X11 (Xvfb) and Wayland (headless sway).
+`tests/ui-smoke.sh` drives a real window in a throwaway home folder and checks the results through files the shells write: a crash report, a three-pane profile, typing, copy mode, pasting several lines, a saved command, Find in All Tabs and saving the session. CI runs it with bash, zsh and fish, inside an ssh login, and under both X11 (Xvfb) and Wayland (headless sway).
 
 ```bash
 tests/ui-smoke.sh target/debug/el-terminal                          # bash on Xvfb
@@ -280,6 +284,10 @@ src/
   copy_mode.rs     # keyboard copy mode
   alt_screen.rs    # tells when a full-screen program is showing
   session.rs       # session restore (layout, pane output, Ask conversation)
+  paste.rs         # pasting, and the question before a risky one
+  snippets.rs      # saved commands and their blanks
+  shell_hooks.rs   # time and result of commands (hooks in shell/)
+  system_theme.rs  # the desktop's light or dark mode
   notify.rs        # desktop notifications and their clicks
   blur.rs          # Wayland compositor backdrop blur
   tab_bar.rs       # pill tabs / chrome widgets

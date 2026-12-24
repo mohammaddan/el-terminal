@@ -23,6 +23,15 @@ fn default_ask_share_terminal_context() -> bool {
     false
 }
 
+/// The theme for the desktop's light mode until one is chosen.
+fn default_light_theme() -> String {
+    LIGHT_THEME_DEFAULT.into()
+}
+
+fn default_light_style() -> ThemeStyle {
+    ThemeStyle::preset(LIGHT_THEME_DEFAULT)
+}
+
 fn default_theme_style() -> ThemeStyle {
     ThemeStyle::preset(&default_theme_id())
 }
@@ -373,6 +382,8 @@ fn default_restore_session() -> bool {
     true
 }
 
+const LIGHT_THEME_DEFAULT: &str = "light";
+
 pub const NOTIFY_AFTER_SECS_DEFAULT: u32 = 10;
 pub const NOTIFY_AFTER_SECS_MAX: u32 = 3600;
 
@@ -381,6 +392,14 @@ fn default_notify_finished_commands() -> bool {
 }
 
 fn default_prompt_separators() -> bool {
+    true
+}
+
+fn default_command_results() -> bool {
+    true
+}
+
+fn default_confirm_paste() -> bool {
     true
 }
 
@@ -417,6 +436,9 @@ pub struct AppSettings {
     /// Whether programs may set the clipboard with OSC 52.
     #[serde(default)]
     pub clipboard_write: ClipboardWrite,
+    /// Ask before pasting several lines, sudo or hidden characters.
+    #[serde(default = "default_confirm_paste")]
+    pub confirm_paste: bool,
     /// Reopen the last window's tabs, splits and directories on startup.
     #[serde(default = "default_restore_session")]
     pub restore_session: bool,
@@ -435,12 +457,24 @@ pub struct AppSettings {
     /// Draw a thin line above each prompt.
     #[serde(default = "default_prompt_separators")]
     pub prompt_separators: bool,
+    /// Show each command's time and whether it failed, on the line below it.
+    #[serde(default = "default_command_results")]
+    pub command_results: bool,
     /// List useful shortcuts in the first tab when the first window opens.
     #[serde(default = "default_show_shortcuts")]
     pub show_shortcuts: bool,
-    /// Active theme style (UI + chrome + VTE). Missing on old configs → preset for `theme`.
+    /// Colors of `theme` (UI + chrome + VTE), as edited. Missing on old configs → preset for
+    /// `theme`. What to draw with is `active_style`.
     #[serde(default = "default_theme_style")]
     pub style: ThemeStyle,
+    /// Use `light_theme` while the desktop is in light mode, `theme` otherwise.
+    #[serde(default)]
+    pub follow_system: bool,
+    #[serde(default = "default_light_theme")]
+    pub light_theme: String,
+    /// Colors of `light_theme`, as edited.
+    #[serde(default = "default_light_style")]
+    pub light_style: ThemeStyle,
     /// Shortcuts changed in Settings: window action → accelerators. An empty
     /// list turns the action's shortcut off. Unlisted actions use defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -448,6 +482,9 @@ pub struct AppSettings {
     /// Named folders and commands to open in a new tab.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<crate::profiles::Profile>,
+    /// Command lines to pick from the palette, with blanks to fill in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_commands: Vec<crate::snippets::SavedCommand>,
 }
 
 impl Default for AppSettings {
@@ -456,6 +493,9 @@ impl Default for AppSettings {
         Self {
             style: ThemeStyle::preset(&theme),
             theme,
+            follow_system: false,
+            light_theme: default_light_theme(),
+            light_style: default_light_style(),
             font_size: FONT_SIZE_DEFAULT,
             font_family: "JetBrains Mono".into(),
             llm_endpoint: "https://api.openai.com/v1".into(),
@@ -464,15 +504,18 @@ impl Default for AppSettings {
             ask_prefix: ASK_PREFIX_DEFAULT.into(),
             ask_share_terminal_context: false,
             clipboard_write: ClipboardWrite::Ask,
+            confirm_paste: true,
             restore_session: true,
             restore_output: true,
             notify_finished_commands: true,
             notify_after_secs: NOTIFY_AFTER_SECS_DEFAULT,
             notify_bell: true,
             prompt_separators: true,
+            command_results: true,
             show_shortcuts: true,
             shortcuts: BTreeMap::new(),
             profiles: Vec::new(),
+            saved_commands: Vec::new(),
         }
     }
 }
@@ -486,6 +529,10 @@ impl AppSettings {
         self.font_size = Self::clamp_font_size(self.font_size);
         if theme_by_id(&self.theme).is_none() {
             self.theme = default_theme_id();
+        }
+        if theme_by_id(&self.light_theme).is_none() {
+            self.light_theme = default_light_theme();
+            self.light_style = default_light_style();
         }
         if self.font_family.trim().is_empty() {
             self.font_family = "JetBrains Mono".into();
@@ -505,8 +552,24 @@ impl AppSettings {
         }
         self.notify_after_secs = self.notify_after_secs.clamp(1, NOTIFY_AFTER_SECS_MAX);
         self.style.normalize();
+        self.light_style.normalize();
         crate::shortcuts::normalize(&mut self.shortcuts);
         crate::profiles::normalize(&mut self.profiles);
+        crate::snippets::normalize(&mut self.saved_commands);
+    }
+
+    /// Whether the light theme is the one in use now.
+    pub fn uses_light_theme(&self) -> bool {
+        self.follow_system && crate::system_theme::is_light()
+    }
+
+    /// The colors to draw with now.
+    pub fn active_style(&self) -> &ThemeStyle {
+        if self.uses_light_theme() {
+            &self.light_style
+        } else {
+            &self.style
+        }
     }
 
     pub fn font_description(&self) -> String {
@@ -562,6 +625,17 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_settings_keep_their_theme_and_get_the_new_defaults() {
+        let old = r#"{"theme":"nord","font_size":12,"font_family":"monospace",
+            "llm_endpoint":"","llm_api_key":"","llm_model":""}"#;
+        let mut settings: super::AppSettings = serde_json::from_str(old).unwrap();
+        settings.normalize();
+        assert_eq!(settings.theme, "nord");
+        assert!(!settings.follow_system && !settings.uses_light_theme());
+        assert_eq!(settings.light_theme, "light");
+        assert!(settings.confirm_paste && settings.saved_commands.is_empty());
+    }
 
     #[test]
     fn separators_missing_from_a_theme_follow_its_text() {

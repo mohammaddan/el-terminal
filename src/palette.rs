@@ -43,12 +43,16 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Copy Mode (select with the keyboard)", "copy-mode", ""),
     ("Ask…", "ask", ""),
     ("Explain Last Command", "explain", ""),
+    ("Explain Last Failed Command", "explain-failure", ""),
+    ("Go to Previous Failed Command", "previous-failure", ""),
     ("Settings…", "settings", ""),
     ("Quit", "quit", ""),
 ];
 
 /// Widget name of a profile's row, followed by its index.
 const PROFILE_ROW: &str = "profile:";
+/// The same for a saved command.
+const SAVED_ROW: &str = "saved:";
 
 pub struct Palette {
     root: GtkBox,
@@ -99,7 +103,9 @@ impl Palette {
             .list
             .set_filter_func(move |row| matches(&row_title(row), &filter.text()));
 
-        palette.entry.connect_search_changed(clone!(
+        // Not `search-changed`, which waits a moment: Enter right after typing
+        // would run the row selected before.
+        palette.entry.connect_changed(clone!(
             #[weak]
             palette,
             move |_| {
@@ -188,33 +194,54 @@ impl Palette {
     fn run(&self, row: &ListBoxRow) {
         let action = row.widget_name().to_string();
         self.hide();
-        let _ = match action
-            .strip_prefix(PROFILE_ROW)
-            .and_then(|n| n.parse::<u32>().ok())
-        {
-            Some(index) => WidgetExt::activate_action(
-                &self.window,
-                "win.open-profile",
-                Some(&index.to_variant()),
-            ),
-            None => WidgetExt::activate_action(&self.window, &format!("win.{action}"), None),
-        };
+        for (prefix, target) in [
+            (PROFILE_ROW, "win.open-profile"),
+            (SAVED_ROW, "win.insert-command"),
+        ] {
+            if let Some(index) = action
+                .strip_prefix(prefix)
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                let _ = WidgetExt::activate_action(&self.window, target, Some(&index.to_variant()));
+                return;
+            }
+        }
+        let _ = WidgetExt::activate_action(&self.window, &format!("win.{action}"), None);
     }
 
     /// List these launch profiles after the window's own actions.
     /// Each profile's name and shortcut.
     pub fn set_profiles(&self, profiles: &[(String, String)]) {
+        self.replace_rows(
+            PROFILE_ROW,
+            profiles.iter().map(|(name, shortcut)| {
+                let shortcut = crate::shortcuts::label(shortcut);
+                (format!("Open Profile: {name}"), shortcut)
+            }),
+        );
+    }
+
+    /// List the saved commands by name.
+    pub fn set_saved_commands(&self, names: &[String]) {
+        self.replace_rows(
+            SAVED_ROW,
+            names
+                .iter()
+                .map(|name| (format!("Saved Command: {name}"), String::new())),
+        );
+    }
+
+    /// Replace the rows whose widget name starts with `prefix` by these
+    /// titles and hints.
+    fn replace_rows(&self, prefix: &str, rows: impl Iterator<Item = (String, String)>) {
         for row in self.rows(false) {
-            if row.widget_name().starts_with(PROFILE_ROW) {
+            if row.widget_name().starts_with(prefix) {
                 self.list.remove(&row);
             }
         }
-        for (index, (name, shortcut)) in profiles.iter().enumerate() {
-            self.list.append(&command_row(
-                &format!("Open Profile: {name}"),
-                &format!("{PROFILE_ROW}{index}"),
-                &crate::shortcuts::label(shortcut),
-            ));
+        for (index, (title, hint)) in rows.enumerate() {
+            self.list
+                .append(&command_row(&title, &format!("{prefix}{index}"), &hint));
         }
     }
 
@@ -280,7 +307,7 @@ impl Palette {
         };
         for row in self.rows(false) {
             let action = row.widget_name();
-            if action.starts_with(PROFILE_ROW) {
+            if action.starts_with(PROFILE_ROW) || action.starts_with(SAVED_ROW) {
                 continue;
             }
             let Some(shortcut) = row
@@ -308,6 +335,7 @@ fn command_row(title: &str, action: &str, hint: &str) -> ListBoxRow {
     let label = Label::new(Some(title));
     label.set_xalign(0.0);
     label.set_hexpand(true);
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     content.append(&label);
     let shortcut = Label::new(Some(hint));
     shortcut.add_css_class("palette-shortcut");

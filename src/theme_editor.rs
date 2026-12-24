@@ -244,6 +244,13 @@ impl ThemeEditor {
         (self.on_change)(&style);
     }
 
+    /// Edit `style`, which started as `theme_id`.
+    pub fn load_style(&self, theme_id: &str, style: &ThemeStyle) {
+        *self.theme_id.borrow_mut() = theme_id.to_string();
+        self.load(style);
+        (self.on_change)(style);
+    }
+
     fn load(&self, style: &ThemeStyle) {
         *self.style.borrow_mut() = style.clone();
         self.loading.set(true);

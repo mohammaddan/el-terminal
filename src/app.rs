@@ -6,6 +6,7 @@ use crate::find_all;
 use crate::launch;
 use crate::notify;
 use crate::palette;
+use crate::paste;
 use crate::profiles;
 use crate::prompt_marks;
 use crate::pty_bridge::FinishedCommand;
@@ -334,9 +335,19 @@ pub fn build_ui(app: &Application) {
         pending_command: RefCell::new(launch_opts.command),
         pending_cwd: RefCell::new(launch_opts.working_directory),
     });
+    follow_system_theme(&state);
     apply_theme_style(&state);
     terminal_tab::set_clipboard_policy(state.settings.borrow().clipboard_write);
     prompt_marks::set_separators(state.settings.borrow().prompt_separators);
+    paste::set_confirm(state.settings.borrow().confirm_paste);
+    prompt_marks::set_results(state.settings.borrow().command_results);
+    {
+        let weak = Rc::downgrade(&state);
+        paste::set_pane_counter(move |terminal| {
+            weak.upgrade()
+                .map_or(1, |state| broadcast_targets(&state, terminal).len() + 1)
+        });
+    }
 
     let search_bar = {
         let weak = Rc::downgrade(&state);
@@ -1229,6 +1240,28 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     ));
     state.window.add_action(&open_profile_action);
 
+    let insert_command_action =
+        gio::SimpleAction::new("insert-command", Some(glib::VariantTy::UINT32));
+    insert_command_action.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, index| {
+            let Some(index) = index.and_then(|v| v.get::<u32>()) else {
+                return;
+            };
+            let saved = state
+                .settings
+                .borrow()
+                .saved_commands
+                .get(index as usize)
+                .cloned();
+            if let (Some(saved), Some(terminal)) = (saved, active_terminal(&state)) {
+                crate::snippets::insert(&terminal, &saved);
+            }
+        }
+    ));
+    state.window.add_action(&insert_command_action);
+
     let broadcast_action = gio::SimpleAction::new("broadcast", None);
     broadcast_action.connect_activate(clone!(
         #[strong]
@@ -1236,6 +1269,28 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         move |_, _| toggle_broadcast(&state)
     ));
     state.window.add_action(&broadcast_action);
+
+    let explain_failure = gio::SimpleAction::new("explain-failure", None);
+    explain_failure.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| explain(&state, Which::Failed)
+    ));
+    state.window.add_action(&explain_failure);
+
+    let previous_failure = gio::SimpleAction::new("previous-failure", None);
+    previous_failure.connect_activate(clone!(
+        #[strong]
+        state,
+        move |_, _| {
+            if let Some(term) = active_terminal(&state) {
+                if !prompt_marks::jump_to_failure(&term) {
+                    term.error_bell();
+                }
+            }
+        }
+    ));
+    state.window.add_action(&previous_failure);
 
     let explain_action = gio::SimpleAction::new("explain", None);
     explain_action.connect_activate(clone!(
@@ -1313,12 +1368,15 @@ enum Which {
     Last,
     /// The one last right-clicked.
     Clicked,
+    /// The newest one that failed.
+    Failed,
 }
 
 fn command_text(term: &Terminal, which: Which, max_chars: usize) -> Option<(String, String)> {
     match which {
         Which::Last => prompt_marks::last_command(term, max_chars),
         Which::Clicked => prompt_marks::clicked_command(term, max_chars),
+        Which::Failed => prompt_marks::failed_command(term, max_chars),
     }
 }
 
@@ -1340,8 +1398,7 @@ fn explain(state: &Rc<AppState>, which: Which) {
     let Some(term) = active_terminal(state) else {
         return;
     };
-    let selected = term
-        .has_selection()
+    let selected = (term.has_selection() && !matches!(which, Which::Failed))
         .then(|| term.text_selected(vte4::Format::Text))
         .flatten()
         .map(|text| text.trim().to_string())
@@ -1351,7 +1408,10 @@ fn explain(state: &Rc<AppState>, which: Which) {
         None => match command_text(&term, which, prompt_marks::EXPLAIN_MAX_CHARS) {
             Some((command, output)) => ask::explain_prompt(Some(&command), &output),
             None => {
-                panel.notify("No command to explain yet: run one, or select some text first.");
+                panel.notify(match which {
+                    Which::Failed => "No failed command in this pane.",
+                    _ => "No command to explain yet: run one, or select some text first.",
+                });
                 return;
             }
         },
@@ -1392,7 +1452,7 @@ fn install_actions(state: &Rc<AppState>) {
             state,
             move || {
                 if let Some(term) = active_terminal(&state) {
-                    terminal_tab::paste_clipboard(&term);
+                    paste::paste_clipboard(&term);
                 }
             }
         ),
@@ -1575,6 +1635,7 @@ fn open_settings(state: &Rc<AppState>) {
                     eprintln!("failed to save settings: {err}");
                 }
                 *state.settings.borrow_mut() = new_settings;
+                follow_system_theme(&state);
                 apply_settings_to_all(&state);
             }
         ),
@@ -1635,14 +1696,26 @@ fn toggle_ask(state: &AppState) {
 
 fn apply_theme_style(state: &AppState) {
     let settings = state.settings.borrow();
+    let style = settings.active_style();
+    state.style_provider.load_from_string(&style.to_css());
     state
-        .style_provider
-        .load_from_string(&settings.style.to_css());
-    state.chrome.apply_style(
-        settings.style.window_radius,
-        settings.style.chrome_fill,
-        settings.style.window_border,
-    );
+        .chrome
+        .apply_style(style.window_radius, style.chrome_fill, style.window_border);
+}
+
+/// Start watching the desktop's light or dark mode, if the settings follow it.
+fn follow_system_theme(state: &Rc<AppState>) {
+    if !state.settings.borrow().follow_system {
+        return;
+    }
+    let weak = Rc::downgrade(state);
+    crate::system_theme::watch(move || {
+        if let Some(state) = weak.upgrade() {
+            if state.settings.borrow().follow_system {
+                apply_settings_to_all(&state);
+            }
+        }
+    });
 }
 
 fn apply_settings_to_all(state: &AppState) {
@@ -1652,12 +1725,14 @@ fn apply_settings_to_all(state: &AppState) {
     let settings = state.settings.borrow().clone();
     terminal_tab::set_clipboard_policy(settings.clipboard_write);
     prompt_marks::set_separators(settings.prompt_separators);
+    paste::set_confirm(settings.confirm_paste);
+    prompt_marks::set_results(settings.command_results);
     let tabs = state.tabs.borrow();
     for tab in tabs.iter() {
         for pane in &tab.panes {
             terminal_tab::apply_font(&pane.terminal, &settings);
-            terminal_tab::apply_palette(&pane.terminal, &settings.style);
-            terminal_links::set_link_color(&pane.terminal, &settings.style.accent_blue);
+            terminal_tab::apply_palette(&pane.terminal, settings.active_style());
+            terminal_links::set_link_color(&pane.terminal, &settings.active_style().accent_blue);
             prompt_marks::refresh(&pane.terminal);
         }
     }
@@ -1700,6 +1775,14 @@ fn show_profiles(state: &AppState) {
     };
     if let Some(palette) = state.palette.borrow().as_ref() {
         palette.set_profiles(&profiles);
+        let names: Vec<String> = state
+            .settings
+            .borrow()
+            .saved_commands
+            .iter()
+            .map(|saved| saved.name.clone())
+            .collect();
+        palette.set_saved_commands(&names);
     }
     state.profiles_menu.remove_all();
     if profiles.is_empty() {
@@ -2430,25 +2513,31 @@ fn wire_broadcast(state: &Rc<AppState>, terminal: &Terminal) {
         let Some(state) = state.upgrade() else {
             return;
         };
-        let others: Vec<Terminal> = state
-            .tabs
-            .borrow()
-            .iter()
-            .find(|tab| tab.broadcast.get() && tab.panes.iter().any(|p| p.terminal == *terminal))
-            .map(|tab| {
-                tab.panes
-                    .iter()
-                    .map(|p| p.terminal.clone())
-                    .filter(|t| t != terminal)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let others = broadcast_targets(&state, terminal);
         BROADCASTING.set(true);
         for other in others {
             other.feed_child(text.as_bytes());
         }
         BROADCASTING.set(false);
     });
+}
+
+/// The other panes that get what is typed in `terminal`: none unless its tab
+/// broadcasts.
+fn broadcast_targets(state: &AppState, terminal: &Terminal) -> Vec<Terminal> {
+    state
+        .tabs
+        .borrow()
+        .iter()
+        .find(|tab| tab.broadcast.get() && tab.panes.iter().any(|p| p.terminal == *terminal))
+        .map(|tab| {
+            tab.panes
+                .iter()
+                .map(|p| p.terminal.clone())
+                .filter(|t| t != terminal)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether bytes a terminal sends to its program came from the user. The

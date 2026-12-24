@@ -33,7 +33,9 @@ jobs:
             libgtk-4-dev \
             libvte-2.91-gtk4-dev \
             xdotool \
-            xvfb
+            xvfb \
+            zsh \
+            fish
 
       - name: Cache cargo
         uses: actions/cache@v4

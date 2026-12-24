@@ -74,6 +74,8 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("find-all", "Find in all tabs", &["<Control><Shift>h"]),
     ("ask", "Ask", &["<Control><Shift>slash"]),
     ("explain", "Explain last command", &["<Control><Shift>e"]),
+    ("explain-failure", "Explain last failed command", &[]),
+    ("previous-failure", "Go to previous failed command", &[]),
     ("palette", "Command palette", &["<Control><Shift>p"]),
     ("settings", "Settings", &["<Control><Shift>comma"]),
     ("quit", "Quit", &["<Control><Shift>q"]),
