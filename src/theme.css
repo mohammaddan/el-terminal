@@ -8,6 +8,8 @@
 @define-color accent_blue #6cb6ff;
 @define-color accent_purple #b794f6;
 @define-color border_subtle alpha(#ffffff, 0.10);
+@define-color pane_separator alpha(#e6e8eb, 0.40);
+@define-color prompt_separator alpha(#e6e8eb, 0.18);
 @define-color popover_bg alpha(#14171c, 0.92);
 @define-color settings_bg alpha(#14171c, 0.96);
 @define-color ask_panel_bg alpha(#12151a, 0.92);
@@ -157,7 +159,7 @@ vte-terminal {
    GTK keeps a few pixels on each side draggable (see new_paned). */
 .terminal-paned>separator {
   background: none;
-  background-color: alpha(@fg_primary, 0.4);
+  background-color: @pane_separator;
   border: none;
   box-shadow: none;
   margin: 0;
@@ -590,7 +592,7 @@ popover.menu modelbutton:hover {
 
 /* 1px line above each prompt (drawn by prompt_marks, in this color). */
 .prompt-separators {
-  color: alpha(@fg_primary, 0.18);
+  color: @prompt_separator;
 }
 
 /* Per-pane scrollbar over the terminal's right edge. Hidden until you

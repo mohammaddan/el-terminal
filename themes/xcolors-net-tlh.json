@@ -25,6 +25,8 @@
   "accent_blue": "#4695c8",
   "accent_purple": "#a78edb",
   "border_subtle": "alpha(#66ff66, 0.12)",
+  "pane_separator": "alpha(#66ff66, 0.40)",
+  "prompt_separator": "alpha(#66ff66, 0.18)",
   "popover_bg": "alpha(#1c1c1c, 0.94)",
   "settings_bg": "alpha(#1c1c1c, 0.96)",
   "ask_panel_bg": "alpha(#101010, 0.94)",

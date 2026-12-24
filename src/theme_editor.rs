@@ -2,7 +2,7 @@
 //! change any terminal or interface color. The edited colors are saved with
 //! the settings (`AppSettings::style`); picking another theme replaces them.
 
-use crate::settings::ThemeStyle;
+use crate::settings::{default_pane_separator, default_prompt_separator, ThemeStyle};
 use gtk4::gdk::RGBA;
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
@@ -25,6 +25,8 @@ pub enum Field {
     Warning,
     Danger,
     WindowBg,
+    PaneSeparator,
+    PromptSeparator,
 }
 
 const ANSI_NAMES: [&str; 8] = [
@@ -34,7 +36,10 @@ const ANSI_NAMES: [&str; 8] = [
 impl Field {
     /// Colors with an opacity of their own.
     fn has_alpha(self) -> bool {
-        matches!(self, Field::TerminalBg | Field::WindowBg)
+        matches!(
+            self,
+            Field::TerminalBg | Field::WindowBg | Field::PaneSeparator | Field::PromptSeparator
+        )
     }
 
     pub fn read(self, style: &ThemeStyle) -> RGBA {
@@ -51,6 +56,8 @@ impl Field {
             Field::Links => parse(&style.accent_blue),
             Field::Warning => parse(&style.warning),
             Field::Danger => parse(&style.danger),
+            Field::PaneSeparator => parse(&style.pane_separator),
+            Field::PromptSeparator => parse(&style.prompt_separator),
             Field::WindowBg => {
                 let [r, g, b, a] = style.chrome_fill;
                 RGBA::new(r as f32, g as f32, b as f32, a as f32)
@@ -68,6 +75,13 @@ impl Field {
             Field::Palette(i) => style.palette[i] = hex,
             Field::FgPrimary => {
                 style.border_subtle = format!("alpha({hex}, 0.12)");
+                // The separators follow the text unless set on their own.
+                if style.pane_separator == default_pane_separator(&style.fg_primary) {
+                    style.pane_separator = default_pane_separator(&hex);
+                }
+                if style.prompt_separator == default_prompt_separator(&style.fg_primary) {
+                    style.prompt_separator = default_prompt_separator(&hex);
+                }
                 style.fg_primary = hex;
             }
             Field::FgMuted => style.fg_muted = hex,
@@ -82,6 +96,8 @@ impl Field {
             Field::Links => style.accent_blue = hex,
             Field::Warning => style.warning = hex,
             Field::Danger => style.danger = hex,
+            Field::PaneSeparator => style.pane_separator = with_alpha(&hex, color.alpha()),
+            Field::PromptSeparator => style.prompt_separator = with_alpha(&hex, color.alpha()),
             Field::WindowBg => {
                 style.chrome_fill = [
                     f64::from(color.red()),
@@ -107,7 +123,24 @@ fn derive_surfaces(style: &mut ThemeStyle, bg: &str) {
     style.settings_bg = format!("alpha(mix({bg}, {fg}, 0.03), 0.98)");
 }
 
+/// GTK's `alpha(color, opacity)`, as themes write see-through colors.
+fn with_alpha(hex: &str, alpha: f32) -> String {
+    format!("alpha({hex}, {:.2})", alpha.clamp(0.0, 1.0))
+}
+
+/// A color as themes write them, `alpha(color, opacity)` included (which
+/// only GTK's CSS understands on its own).
 fn parse(text: &str) -> RGBA {
+    let inner = text
+        .trim()
+        .strip_prefix("alpha(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.rsplit_once(','));
+    if let Some((color, alpha)) = inner {
+        if let (Ok(color), Ok(alpha)) = (RGBA::parse(color.trim()), alpha.trim().parse::<f32>()) {
+            return color.with_alpha(color.alpha() * alpha.clamp(0.0, 1.0));
+        }
+    }
     RGBA::parse(text).unwrap_or(RGBA::new(0.5, 0.5, 0.5, 1.0))
 }
 
@@ -173,6 +206,8 @@ impl ThemeEditor {
             editor.color_row("Warnings", Field::Warning),
             editor.color_row("Errors", Field::Danger),
             editor.color_row("Window background", Field::WindowBg),
+            editor.color_row("Line between panes", Field::PaneSeparator),
+            editor.color_row("Line between commands", Field::PromptSeparator),
         ];
 
         reset.connect_clicked(clone!(
@@ -341,6 +376,23 @@ mod tests {
         assert!(style
             .to_css()
             .contains("@define-color bg_tab alpha(mix(#ff0000, #ffffff, 0.12), 0.85);"));
+    }
+
+    #[test]
+    fn separators_follow_the_text_until_set() {
+        let mut style = ThemeStyle::preset(&crate::settings::default_theme_id());
+        style.normalize();
+        Field::FgPrimary.write(&mut style, &RGBA::new(1.0, 0.0, 0.0, 1.0));
+        assert_eq!(style.pane_separator, "alpha(#ff0000, 0.40)");
+        assert_eq!(style.prompt_separator, "alpha(#ff0000, 0.18)");
+
+        let blue = RGBA::new(0.0, 0.0, 1.0, 0.5);
+        Field::PaneSeparator.write(&mut style, &blue);
+        assert_eq!(style.pane_separator, "alpha(#0000ff, 0.50)");
+        assert_eq!(Field::PaneSeparator.read(&style), blue);
+        Field::FgPrimary.write(&mut style, &RGBA::new(0.0, 1.0, 0.0, 1.0));
+        assert_eq!(style.pane_separator, "alpha(#0000ff, 0.50)");
+        assert_eq!(style.prompt_separator, "alpha(#00ff00, 0.18)");
     }
 
     #[test]

@@ -27,6 +27,16 @@ fn default_theme_style() -> ThemeStyle {
     ThemeStyle::preset(&default_theme_id())
 }
 
+/// The pane divider of a theme that doesn't set one.
+pub fn default_pane_separator(fg: &str) -> String {
+    format!("alpha({fg}, 0.40)")
+}
+
+/// The line above prompts of a theme that doesn't set one.
+pub fn default_prompt_separator(fg: &str) -> String {
+    format!("alpha({fg}, 0.18)")
+}
+
 /// Named theme pack loaded from a JSON file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThemePreset {
@@ -56,6 +66,13 @@ pub struct ThemeStyle {
     pub accent_blue: String,
     pub accent_purple: String,
     pub border_subtle: String,
+    /// Divider between panes. Missing (older settings and custom themes) →
+    /// a shade of `fg_primary`, see [`ThemeStyle::normalize`].
+    #[serde(default)]
+    pub pane_separator: String,
+    /// Line above each prompt. Missing → a shade of `fg_primary`.
+    #[serde(default)]
+    pub prompt_separator: String,
     pub popover_bg: String,
     pub settings_bg: String,
     pub ask_panel_bg: String,
@@ -95,6 +112,12 @@ impl ThemeStyle {
         for channel in &mut self.terminal_bg {
             *channel = channel.clamp(0.0, 1.0);
         }
+        if self.pane_separator.trim().is_empty() {
+            self.pane_separator = default_pane_separator(&self.fg_primary);
+        }
+        if self.prompt_separator.trim().is_empty() {
+            self.prompt_separator = default_prompt_separator(&self.fg_primary);
+        }
         if self.tab_border.trim().is_empty() {
             self.tab_border = "transparent".into();
         }
@@ -116,6 +139,8 @@ impl ThemeStyle {
 @define-color accent_blue {accent_blue};
 @define-color accent_purple {accent_purple};
 @define-color border_subtle {border_subtle};
+@define-color pane_separator {pane_separator};
+@define-color prompt_separator {prompt_separator};
 @define-color popover_bg {popover_bg};
 @define-color settings_bg {settings_bg};
 @define-color ask_panel_bg {ask_panel_bg};
@@ -164,6 +189,8 @@ impl ThemeStyle {
             accent_blue = self.accent_blue,
             accent_purple = self.accent_purple,
             border_subtle = self.border_subtle,
+            pane_separator = self.pane_separator,
+            prompt_separator = self.prompt_separator,
             popover_bg = self.popover_bg,
             settings_bg = self.settings_bg,
             ask_panel_bg = self.ask_panel_bg,
@@ -535,6 +562,23 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn separators_missing_from_a_theme_follow_its_text() {
+        let mut theme: serde_json::Value = serde_json::from_str(super::BUILTIN_THEME).unwrap();
+        let bundled = super::builtin_theme().style;
+        let fields = theme.as_object_mut().unwrap();
+        fields.remove("pane_separator").unwrap();
+        fields.remove("prompt_separator").unwrap();
+        let mut old: super::ThemePreset = serde_json::from_value(theme).unwrap();
+        old.style.normalize();
+        assert_eq!(old.style.pane_separator, bundled.pane_separator);
+        assert_eq!(old.style.prompt_separator, bundled.prompt_separator);
+        assert!(old
+            .style
+            .to_css()
+            .contains("@define-color pane_separator alpha(#e6e8eb, 0.40);"));
+    }
 
     #[test]
     fn the_built_in_theme_loads() {

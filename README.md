@@ -37,6 +37,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 **Settings** (`Ctrl+Shift+,` or menu → Settings…)
 - Theme presets: Glass Dark, Nord, Solarized Dark, Light and many base16 themes
 - **Appearance → Terminal colors / Window colors**: change any of the theme's colors (terminal text and background, the 16-color palette, interface text, accent, links, warnings, errors, window background). Changes preview live and are kept with your settings; **Reset Colors to Theme** goes back, and choosing another theme starts over from its colors
+- **Custom themes**: put a JSON file in `~/.config/el-terminal/themes/`, starting from a copy of one in [`themes/`](themes). `pane_separator` and `prompt_separator` color the line between panes and the line between commands; without them, both are a shade of `fg_primary`
 - **Keyboard**: change the shortcut of any window action. Click a shortcut and press the new keys (they must include Ctrl, Alt or Super); Backspace turns it off, Escape cancels. A key already in use moves to the new action, and the page says which one lost it. The command palette and menus show your keys. Zoom and prompt jumps stay fixed
 - Font family and size
 - OpenAI-compatible LLM: endpoint, API key, model
@@ -232,6 +233,8 @@ If El-Terminal crashes, it saves a report (version, system, the error and a back
 
 
 The Packages workflow builds every package, installs each in a clean container and opens the app. It runs when a push to `main` changes the version or anything under `packaging/`, so push the release commit and wait for it to pass before pushing the tag. The Release workflow runs it again and publishes only if every package passes.
+
+Each release's notes are its section in [CHANGELOG.md](CHANGELOG.md): add changes under **Unreleased** as you make them, and rename that heading to the version and date (`## 1.20.0 - 2027-01-31`) in the release commit. The release stops if the version has no section. Editing the changelog later updates the release pages too.
 
 Optional checks before tagging:
 

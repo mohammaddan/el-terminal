@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   version:
-    name: Tag matches Cargo.toml
+    name: Version and changelog
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +20,7 @@ jobs:
             echo "tag $GITHUB_REF_NAME, but Cargo.toml has $version"
             exit 1
           }
+          packaging/release-notes.sh "$version"
 
   packages:
     name: Packages
@@ -35,6 +36,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Take the notes from CHANGELOG.md
+        run: packaging/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+
       - name: Get the packages
         uses: actions/download-artifact@v4
         with:
@@ -47,6 +54,6 @@ jobs:
         with:
           files: dist/*
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          body_path: notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

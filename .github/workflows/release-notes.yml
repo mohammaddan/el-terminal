@@ -1,0 +1,28 @@
+name: Release notes
+
+# Keeps the notes on the releases page the same as CHANGELOG.md. Notes
+# written by hand on GitHub are left alone.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "CHANGELOG.md"
+      - "packaging/release-notes.sh"
+      - "packaging/update-release-notes.sh"
+      - ".github/workflows/release-notes.yml"
+
+permissions:
+  contents: write
+
+concurrency: release-notes
+
+jobs:
+  update:
+    name: Update release pages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: packaging/update-release-notes.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
