@@ -1,5 +1,5 @@
 //! Learning how each command ended. The shells El-Terminal starts load a small
-//! hook that reports when a command starts and its exit status, as OSC 133
+//! hook that reports each command as it starts and its exit status, as OSC 133
 //! marks with our own `aid`. Your shell's files are never changed, and shells
 //! started any other way are left alone.
 
@@ -125,8 +125,16 @@ impl CommandResult {
 }
 
 const MARK: &[u8] = b"\x1b]133;";
-/// Longest mark body kept; ours are far shorter.
-const BODY_MAX: usize = 64;
+/// Longest mark body kept: a command of 1000 characters and the rest.
+const BODY_MAX: usize = 4096;
+
+/// What the hook reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookEvent {
+    /// This command line, as typed, is starting.
+    Started(String),
+    Ended(CommandResult),
+}
 
 /// Finds the hook's marks in a shell's output.
 #[derive(Default)]
@@ -138,8 +146,9 @@ pub struct ResultSniffer {
 }
 
 impl ResultSniffer {
-    /// Read a chunk of output that arrived at `now`; the results in it.
-    pub fn push(&mut self, chunk: &[u8], now: Instant) -> Vec<CommandResult> {
+    /// Read a chunk of output that arrived at `now`; what the
+    /// hook reported in it.
+    pub fn push(&mut self, chunk: &[u8], now: Instant) -> Vec<HookEvent> {
         let mut found = Vec::new();
         let mut i = 0;
         while i < chunk.len() {
@@ -183,19 +192,23 @@ impl ResultSniffer {
         self.body.clear();
     }
 
-    fn finish(&mut self, now: Instant) -> Option<CommandResult> {
+    fn finish(&mut self, now: Instant) -> Option<HookEvent> {
         let body = std::str::from_utf8(&self.body).ok()?;
         let body = body.strip_suffix(";aid=el-terminal")?;
         if body == "C" {
             self.started = Some(now);
             return None;
         }
+        if let Some(command) = body.strip_prefix("C;cmd=") {
+            self.started = Some(now);
+            return Some(HookEvent::Started(command.to_string()));
+        }
         let status = body.strip_prefix("D;")?.parse().ok()?;
         let started = self.started.take()?;
-        Some(CommandResult {
+        Some(HookEvent::Ended(CommandResult {
             status: Some(status),
             duration: now.saturating_duration_since(started),
-        })
+        }))
     }
 }
 
@@ -224,12 +237,17 @@ mod tests {
             .push(b"\x1b]133;D;0\x07\x1b]133;D;9\x1b\\\x1b]133;", later)
             .is_empty());
         let found = sniffer.push(b"\x1b\x1b]133;D;2;aid=el-terminal\x07", later);
-        assert_eq!(found, [result(2, 3000)]);
+        assert_eq!(found, [HookEvent::Ended(result(2, 3000))]);
         // An end without a start says nothing.
         assert!(sniffer
             .push(b"\x1b]133;D;2;aid=el-terminal\x07", later)
             .is_empty());
-        let long = [MARK, &[b'x'; 200], b"\x07"].concat();
+        let typed = "\x1b]133;C;cmd=echo 'a;b' ü;aid=el-terminal\x07";
+        assert_eq!(
+            sniffer.push(typed.as_bytes(), later),
+            [HookEvent::Started("echo 'a;b' ü".into())]
+        );
+        let long = [MARK, &[b'x'; BODY_MAX + 9], b"\x07"].concat();
         assert!(sniffer.push(&long, later).is_empty());
     }
 
@@ -254,8 +272,11 @@ pub mod shell_tests {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    /// Run `lines` in `shell` with `home`; the statuses found and all output.
-    fn session(shell: &str, home: &Path, lines: &[&str]) -> Option<(Vec<i32>, String)> {
+    type Session = (Vec<i32>, Vec<String>, String);
+
+    /// Run `lines` in `shell` with `home`; the statuses found, the commands
+    /// reported, and all output.
+    fn session(shell: &str, home: &Path, lines: &[&str]) -> Option<Session> {
         let path = ["/usr/bin", "/bin"]
             .iter()
             .map(|dir| format!("{dir}/{shell}"))
@@ -310,6 +331,7 @@ pub mod shell_tests {
 
         let mut sniffer = ResultSniffer::default();
         let mut statuses = Vec::new();
+        let mut commands = Vec::new();
         let mut output = Vec::new();
         let mut lines = lines.iter();
         let mut prompts = 0;
@@ -320,8 +342,12 @@ pub mod shell_tests {
         while let Ok(n @ 1..) = master.read(&mut buf) {
             assert!(Instant::now() < deadline, "{shell} is stuck");
             output.extend_from_slice(&buf[..n]);
-            let found = sniffer.push(&buf[..n], Instant::now());
-            statuses.extend(found.iter().filter_map(|r| r.status));
+            for event in sniffer.push(&buf[..n], Instant::now()) {
+                match event {
+                    HookEvent::Started(command) => commands.push(command),
+                    HookEvent::Ended(result) => statuses.extend(result.status),
+                }
+            }
             let text = String::from_utf8_lossy(&output).into_owned();
             // fish asks what the terminal can do and waits for the answer.
             let asked = text.matches("\x1b[c").count() + text.matches("\x1b[0c").count();
@@ -339,7 +365,8 @@ pub mod shell_tests {
             }
         }
         let _ = child.wait();
-        Some((statuses, String::from_utf8_lossy(&output).into_owned()))
+        let output = String::from_utf8_lossy(&output).into_owned();
+        Some((statuses, commands, output))
     }
 
     fn home(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -354,12 +381,20 @@ pub mod shell_tests {
 
     const LINES: [&str; 5] = ["false", "", "true", "sh -c 'exit 3'", "echo after=$?"];
 
+    /// Every line that ran, then the `exit` that ends the session.
+    fn check_commands(commands: &[String], lines: &[&str]) {
+        let mut ran: Vec<&str> = lines.iter().copied().filter(|l| !l.is_empty()).collect();
+        ran.push("exit");
+        assert_eq!(commands, ran);
+    }
+
     #[test]
     fn bash_reports_results_and_keeps_the_users_hooks() {
         let rc = "u() { echo saw=$?; }\nPROMPT_COMMAND=(u true)\nPS1='READY '\n";
         let home = home("bash", &[(".bashrc", rc)]);
-        if let Some((statuses, output)) = session("bash", &home, &LINES) {
+        if let Some((statuses, commands, output)) = session("bash", &home, &LINES) {
             assert_eq!(statuses, [1, 0, 3, 0], "{output}");
+            check_commands(&commands, &LINES);
             assert!(output.contains("after=3"), "{output}");
             assert!(output.contains("saw=1") && output.contains("saw=3"));
         }
@@ -371,7 +406,7 @@ pub mod shell_tests {
         let rc = "export PROMPT_COMMAND=true\nPS1='READY '\n";
         let home = home("nested", &[(".bashrc", rc)]);
         let lines = ["PS1='READY ' bash --norc -i", "echo nested", "exit"];
-        if let Some((_, output)) = session("bash", &home, &lines) {
+        if let Some((_, _, output)) = session("bash", &home, &lines) {
             assert!(!output.contains("not found"), "{output}");
         }
         let _ = fs::remove_dir_all(home);
@@ -384,8 +419,9 @@ pub mod shell_tests {
         let home = home("zsh", &[(".zshrc", rc), (".zshenv", env)]);
         let mut lines = LINES.to_vec();
         lines.push("echo \"dir=[$ZDOTDIR$EL_TERMINAL_ZDOTDIR] $FROM_ENV\"");
-        if let Some((statuses, output)) = session("zsh", &home, &lines) {
+        if let Some((statuses, commands, output)) = session("zsh", &home, &lines) {
             assert_eq!(statuses, [1, 0, 3, 0, 0], "{output}");
+            check_commands(&commands, &lines);
             assert!(output.contains("after=3"), "{output}");
             assert!(output.contains("saw=1") && output.contains("saw=3"));
             assert!(output.contains("dir=[] yes"), "{output}");
@@ -399,7 +435,8 @@ pub mod shell_tests {
         let home = home("fish", &[(".config/fish/config.fish", config)]);
         let mut lines = LINES;
         lines[4] = "echo after=$status";
-        if let Some((statuses, output)) = session("fish", &home, &lines) {
+        if let Some((statuses, commands, output)) = session("fish", &home, &lines) {
+            check_commands(&commands, &lines);
             // fish reports the final `exit` too.
             assert_eq!(statuses, [1, 0, 3, 0, 0], "{output}");
             assert!(output.contains("after=3"), "{output}");

@@ -1,6 +1,6 @@
 use crate::pty_bridge::{BridgeEvent, FinishedCommand};
 use crate::settings::{AppSettings, ClipboardWrite, ThemeStyle};
-use crate::shell_hooks::CommandResult;
+use crate::shell_hooks::{CommandResult, HookEvent};
 use crate::terminal_links;
 use gtk4::gdk::prelude::DisplayExt;
 use gtk4::gdk::{ButtonEvent, EventType, RGBA};
@@ -494,7 +494,12 @@ fn deliver_events(sink: u64) {
                 crate::prompt_marks::finish(&terminal, result);
                 notify_command_finished(&terminal, &done);
             }
-            BridgeEvent::CommandResult(result) => crate::prompt_marks::finish(&terminal, result),
+            BridgeEvent::Hook(HookEvent::Started(command)) => {
+                crate::prompt_marks::set_typed(&terminal, command);
+            }
+            BridgeEvent::Hook(HookEvent::Ended(result)) => {
+                crate::prompt_marks::finish(&terminal, result);
+            }
         }
     }
 }

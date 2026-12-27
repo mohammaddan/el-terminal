@@ -6,7 +6,7 @@
 use crate::alt_screen::AltScreen;
 use crate::osc52::Osc52Sniffer;
 use crate::prompt_gap::PromptGap;
-use crate::shell_hooks::{CommandResult, ResultSniffer};
+use crate::shell_hooks::{HookEvent, ResultSniffer};
 use gtk4::gio;
 use gtk4::glib;
 use std::io;
@@ -59,8 +59,8 @@ pub enum BridgeEvent {
     Clipboard(String),
     /// A command the shell ran in the foreground has finished.
     CommandFinished(FinishedCommand),
-    /// The shell's hook reported how a command ended.
-    CommandResult(CommandResult),
+    /// The shell's hook reported a command starting or ending.
+    Hook(HookEvent),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -544,8 +544,8 @@ fn run_bridge(
                         for text in osc.push(&scratch[..n]) {
                             on_event(BridgeEvent::Clipboard(text));
                         }
-                        for result in results.push(&scratch[..n], Instant::now()) {
-                            on_event(BridgeEvent::CommandResult(result));
+                        for event in results.push(&scratch[..n], Instant::now()) {
+                            on_event(BridgeEvent::Hook(event));
                         }
                         screen.push(&scratch[..n]);
                         alt_screen.store(screen.active(), Ordering::Relaxed);

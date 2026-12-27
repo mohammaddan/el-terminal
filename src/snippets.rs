@@ -30,6 +30,18 @@ pub fn normalize(commands: &mut Vec<SavedCommand>) {
     commands.retain(|saved| !saved.command.is_empty());
 }
 
+/// Add a command, or rename it if the same one is there already.
+pub fn add(commands: &mut Vec<SavedCommand>, saved: SavedCommand) {
+    let mut new = vec![saved];
+    normalize(&mut new);
+    for saved in new {
+        match commands.iter_mut().find(|c| c.command == saved.command) {
+            Some(known) => known.name = saved.name,
+            None => commands.push(saved),
+        }
+    }
+}
+
 /// Without control characters, so nothing put at a prompt can run by itself.
 fn one_line(text: &str) -> String {
     let text: String = text
@@ -176,17 +188,7 @@ pub fn insert(terminal: &Terminal, saved: &SavedCommand) {
     button.set_halign(Align::End);
     form.append(&button);
 
-    let popover = Popover::new();
-    popover.set_child(Some(&form));
-    popover.set_has_arrow(false);
-    popover.set_parent(terminal);
-    popover.set_position(gtk4::PositionType::Bottom);
-    popover.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(
-        terminal.width() / 2,
-        48,
-        1,
-        1,
-    )));
+    let popover = form_popover(terminal, &form);
 
     let fields = Rc::new(fields);
     let values = Rc::new(clone!(
@@ -243,6 +245,130 @@ pub fn insert(terminal: &Terminal, saved: &SavedCommand) {
     }
     button.connect_clicked(move |_| finish());
 
+    popover.popup();
+    if let Some((_, entry)) = fields.first() {
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    }
+}
+
+/// Ask for a name for `command`, let it be edited, and hand the result to
+/// `on_save`.
+pub fn ask_to_save(
+    terminal: &Terminal,
+    command: &str,
+    known_name: &str,
+    on_save: impl Fn(SavedCommand) + 'static,
+) {
+    let form = GtkBox::new(Orientation::Vertical, 8);
+    form.add_css_class("saved-command");
+    let title = Label::new(Some("Save Command"));
+    title.add_css_class("settings-row-title");
+    title.set_xalign(0.0);
+    form.append(&title);
+
+    let field = |label: &str, text: &str| {
+        let label = Label::new(Some(label));
+        label.add_css_class("settings-row-description");
+        label.set_xalign(0.0);
+        let entry = Entry::new();
+        entry.set_text(text);
+        entry.set_width_chars(48);
+        let field = GtkBox::new(Orientation::Vertical, 2);
+        field.append(&label);
+        field.append(&entry);
+        form.append(&field);
+        entry
+    };
+    let name = field("Name", known_name);
+    name.set_placeholder_text(Some("What it does"));
+    let line = field("Command", &one_line(command));
+
+    let hint = Label::new(None);
+    hint.add_css_class("settings-row-description");
+    hint.set_xalign(0.0);
+    hint.set_wrap(true);
+    hint.set_max_width_chars(56);
+    form.append(&hint);
+    let button = Button::with_label("Save");
+    button.add_css_class("settings-btn");
+    button.set_halign(Align::End);
+    form.append(&button);
+
+    let show = Rc::new(clone!(
+        #[weak]
+        line,
+        #[weak]
+        hint,
+        #[weak]
+        button,
+        move || {
+            let text = one_line(&line.text());
+            button.set_sensitive(!text.is_empty());
+            hint.set_text(&blanks_hint(&text));
+        }
+    ));
+    show();
+    line.connect_changed(move |_| show());
+
+    let popover = form_popover(terminal, &form);
+    let finish = Rc::new(clone!(
+        #[weak]
+        name,
+        #[weak]
+        line,
+        #[weak]
+        popover,
+        move || {
+            let saved = SavedCommand {
+                name: name.text().to_string(),
+                command: line.text().to_string(),
+            };
+            if one_line(&saved.command).is_empty() {
+                line.grab_focus();
+                return;
+            }
+            popover.popdown();
+            on_save(saved);
+        }
+    ));
+    for entry in [&name, &line] {
+        entry.connect_activate(clone!(
+            #[strong]
+            finish,
+            move |_| finish()
+        ));
+    }
+    button.connect_clicked(move |_| finish());
+    popover.popup();
+    name.grab_focus();
+}
+
+fn blanks_hint(command: &str) -> String {
+    let names: Vec<String> = blanks(&parse(command))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    if names.is_empty() {
+        "Write {host} in place of a part to fill in each time.".to_string()
+    } else {
+        format!("Asks each time for: {}", names.join(", "))
+    }
+}
+
+/// A popover for `form` at the top of the pane, which gets focus back after.
+fn form_popover(terminal: &Terminal, form: &GtkBox) -> Popover {
+    let popover = Popover::new();
+    popover.set_child(Some(form));
+    popover.set_has_arrow(false);
+    popover.set_parent(terminal);
+    popover.set_position(gtk4::PositionType::Bottom);
+    popover.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(
+        terminal.width() / 2,
+        48,
+        1,
+        1,
+    )));
     popover.connect_closed(clone!(
         #[weak]
         terminal,
@@ -253,11 +379,7 @@ pub fn insert(terminal: &Terminal, saved: &SavedCommand) {
             terminal.grab_focus();
         }
     ));
-    popover.popup();
-    if let Some((_, entry)) = fields.first() {
-        entry.grab_focus();
-        entry.select_region(0, -1);
-    }
+    popover
 }
 
 #[cfg(test)]
@@ -307,6 +429,28 @@ mod tests {
         ];
         assert_eq!(fill(&parts, &values, false), "ssh me@a.example rm -rf x");
         assert_eq!(fill(&parts, &values[..1], true), "ssh me@{host}");
+    }
+
+    #[test]
+    fn saving_the_same_command_again_renames_it() {
+        let saved = |name: &str, command: &str| SavedCommand {
+            name: name.into(),
+            command: command.into(),
+        };
+        let mut list = vec![saved("Logs", "tail -f x")];
+        add(&mut list, saved("Watch", " tail -f x "));
+        add(&mut list, saved("", "ls"));
+        add(&mut list, saved("Nothing", " "));
+        assert_eq!(list, [saved("Watch", "tail -f x"), saved("ls", "ls")]);
+    }
+
+    #[test]
+    fn the_hint_names_the_blanks() {
+        assert_eq!(
+            blanks_hint("ssh {user}@{host}"),
+            "Asks each time for: user, host"
+        );
+        assert!(blanks_hint("ls").starts_with("Write {host}"));
     }
 
     #[test]

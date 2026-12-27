@@ -66,6 +66,8 @@ struct Mark {
     columns: i64,
     /// Rows of prompt above the command line (1 for a two-line prompt).
     prompt_rows: i64,
+    /// The command as typed, when the shell reported it.
+    typed: Option<String>,
     /// How the command ended, once it has.
     result: Option<CommandResult>,
     /// How the last command before the next mark ended: this one, or one typed
@@ -226,12 +228,92 @@ pub fn failed_command(terminal: &Terminal, max_chars: usize) -> Option<(String, 
     command_at(terminal, Some(row), max_chars)
 }
 
+impl PaneMarks {
+    /// The entered line was complete, so the next one is a new command even at
+    /// a prompt that looks like a continuation, such as `name> `.
+    fn command_ran(&mut self) {
+        if let Some(last) = &mut self.last_entered {
+            last.ambiguous = true;
+        }
+    }
+}
+
+/// The shell reported the command it is starting. One typed ahead has no mark
+/// of its own and is dropped.
+pub fn set_typed(terminal: &Terminal, command: String) {
+    with_marks(terminal, |pane| {
+        pane.reports = true;
+        pane.command_ran();
+        if let Some(mark) = pane.marks.last_mut() {
+            mark.typed.get_or_insert(command);
+        }
+    });
+}
+
+/// Just the command typed at a prompt, without the prompt: the one last
+/// right-clicked, or the newest. `None` where the shell reports commands but
+/// didn't report this one: nothing ran there, or it has several lines.
+pub fn typed_command(terminal: &Terminal, clicked: bool) -> Option<String> {
+    let (row, reports) = with_marks(terminal, |pane| {
+        let row = if clicked {
+            pane.clicked_row
+        } else {
+            // Not an empty or abandoned line entered since.
+            pane.marks
+                .iter()
+                .rfind(|mark| mark.typed.is_some() || mark.result.is_some())
+                .map(|mark| mark.row)
+        };
+        (row, pane.reports)
+    });
+    if row.is_none() && (clicked || reports) {
+        return None;
+    }
+    let (start, end, typed) = section_at(terminal, row)?;
+    if reports && typed.is_none() {
+        return None;
+    }
+    let (text, _) =
+        terminal.text_range_format(Format::Text, start, 0, end, terminal.column_count());
+    let (line, _) = split_command(&text?, 0);
+    Some(match typed {
+        Some(typed) if shows(&line, &typed) => typed.trim().to_string(),
+        _ => without_prompt(&line).to_string(),
+    })
+}
+
+/// Whether `typed` is all of the command on this line. It isn't when the shell
+/// reported another command, such as bash with one kept out of its history.
+fn shows(line: &str, typed: &str) -> bool {
+    let typed = typed.trim();
+    !typed.is_empty()
+        && line.match_indices(typed).any(|(at, _)| {
+            let (before, after) = (&line[..at], &line[at + typed.len()..]);
+            // Only a prompt before it, and nothing or zsh's right-hand prompt
+            // after it.
+            !before.ends_with(char::is_alphanumeric)
+                && (after.is_empty() || after.starts_with("  "))
+        })
+}
+
+/// A guess for shells that don't report the command: what follows the first
+/// thing that looks like the end of a prompt.
+fn without_prompt(line: &str) -> &str {
+    ["$ ", "# ", "% ", "> ", "❯ "]
+        .iter()
+        .filter_map(|end| line.find(end).map(|at| at + end.len()))
+        .min()
+        .map_or(line, |at| &line[at..])
+        .trim()
+}
+
 /// A command ended: the newest one marked, or one typed ahead after it.
 pub fn finish(terminal: &Terminal, result: CommandResult) {
     let changed = with_marks(terminal, |pane| {
         // Where the shell reports results, a bare time only repeats one, and
         // could come late enough to land on the next command.
         pane.reports |= result.status.is_some();
+        pane.command_ran();
         if pane.reports && result.status.is_none() {
             return false;
         }
@@ -264,10 +346,18 @@ pub fn remember_click(terminal: &Terminal, y: f64) {
 /// The command whose section holds `row` (the newest one when `None`), and its
 /// output up to the next prompt or the cursor.
 fn command_at(terminal: &Terminal, row: Option<i64>, max_chars: usize) -> Option<(String, String)> {
+    let (start, end, _) = section_at(terminal, row)?;
+    let (text, _) =
+        terminal.text_range_format(Format::Text, start, 0, end, terminal.column_count());
+    Some(split_command(&text?, max_chars))
+}
+
+/// First and last row of that section, and the command if the shell reported it.
+fn section_at(terminal: &Terminal, row: Option<i64>) -> Option<(i64, i64, Option<String>)> {
     let at_prompt = terminal_tab::shell_has_foreground(terminal);
     let (_, cursor_row) = terminal.cursor_position();
     let columns = terminal.column_count();
-    let (start, end) = with_marks(terminal, |pane| {
+    with_marks(terminal, |pane| {
         // At a prompt the last command ends where that prompt starts.
         let last = if at_prompt {
             line_start(terminal, pane, cursor_row) - terminal_tab::prompt_lines(terminal)
@@ -286,10 +376,8 @@ fn command_at(terminal: &Terminal, row: Option<i64>, max_chars: usize) -> Option
             Some(row) => valid.iter().rposition(|mark| mark.top() <= row)?,
         };
         let end = valid.get(index + 1).map_or(last, |next| next.top() - 1);
-        Some((valid[index].row, end))
-    })?;
-    let (text, _) = terminal.text_range_format(Format::Text, start, 0, end, columns);
-    Some(split_command(&text?, max_chars))
+        Some((valid[index].row, end, valid[index].typed.clone()))
+    })
 }
 
 /// Split a block of screen text into its first line (the command) and the
@@ -651,6 +739,7 @@ pub fn record(terminal: &Terminal) {
             text,
             columns,
             prompt_rows,
+            typed: None,
             result: None,
             closing: None,
         });
@@ -822,6 +911,7 @@ mod tests {
             text: text.to_string(),
             columns: 80,
             prompt_rows: 0,
+            typed: None,
             result: None,
             closing: None,
         }
@@ -837,6 +927,38 @@ mod tests {
         assert_eq!(jump_target(&tops, 9, 200, Direction::Next), Some(49));
         assert_eq!(jump_target(&tops, 89, 200, Direction::Next), Some(200));
         assert_eq!(jump_target(&tops, 200, 200, Direction::Next), None);
+    }
+
+    #[test]
+    fn a_line_after_a_command_ran_is_not_a_continuation() {
+        let mut pane = PaneMarks {
+            last_entered: Some(Entered {
+                end: 4,
+                ambiguous: false,
+            }),
+            ..PaneMarks::default()
+        };
+        assert!(is_continuation(pane.last_entered, 5, "smoke> echo hi"));
+        pane.command_ran();
+        assert!(!is_continuation(pane.last_entered, 5, "smoke> echo hi"));
+    }
+
+    #[test]
+    fn a_reported_command_must_be_on_the_line() {
+        assert!(shows("➜  ~ git status      main", "git status"));
+        assert!(shows("$ echo 'a  b'", "echo 'a  b' "));
+        assert!(!shows("$ secret thing", "git status"));
+        assert!(!shows("$ ", ""));
+        assert!(!shows("$  ls -la", "ls"));
+        assert!(!shows("$ ./tools", "ls"));
+    }
+
+    #[test]
+    fn prompts_are_left_out_when_guessing() {
+        assert_eq!(without_prompt("me@pc:~$ echo '$ x' # y"), "echo '$ x' # y");
+        assert_eq!(without_prompt("root@pc:/# ls"), "ls");
+        assert_eq!(without_prompt("~/src ❯ make"), "make");
+        assert_eq!(without_prompt("make"), "make");
     }
 
     #[test]
@@ -933,6 +1055,7 @@ mod tests {
             text: "$ echo aaaa".to_string(),
             columns: 11,
             prompt_rows: 0,
+            typed: None,
             result: None,
             closing: None,
         };

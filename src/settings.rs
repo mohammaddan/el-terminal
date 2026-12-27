@@ -611,6 +611,30 @@ impl AppSettings {
         settings
     }
 
+    /// Take the saved commands from the file: another window may have added
+    /// some. A missing or broken file changes nothing.
+    pub fn reload_saved_commands(&mut self) {
+        let on_disk = fs::read_to_string(Self::config_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok());
+        if let Some(mut on_disk) = on_disk {
+            crate::snippets::normalize(&mut on_disk.saved_commands);
+            self.saved_commands = on_disk.saved_commands;
+        }
+    }
+
+    /// Save a command, or rename it if it is saved already. Starts from the file
+    /// as it is now: another window may have changed it.
+    pub fn save_command(&mut self, saved: crate::snippets::SavedCommand) -> Result<(), String> {
+        let readable = fs::read_to_string(Self::config_path())
+            .is_ok_and(|raw| serde_json::from_str::<Self>(&raw).is_ok());
+        let mut settings = if readable { Self::load() } else { self.clone() };
+        crate::snippets::add(&mut settings.saved_commands, saved);
+        settings.save()?;
+        self.saved_commands = settings.saved_commands;
+        Ok(())
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let mut settings = self.clone();
         settings.normalize();

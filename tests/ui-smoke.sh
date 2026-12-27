@@ -292,7 +292,33 @@ wait_for "$OUT/saved" 10 || fail "the saved command wasn't at the prompt"
 [ "$(cat "$OUT/saved")" = two-three ] || fail "the saved command gave '$(cat "$OUT/saved")'"
 pass "a saved command is filled in and waits for Enter"
 
-# 3d. The shell loaded the hook that reports command results.
+# 3d. Save Last Command keeps what was typed, without the prompt. (Commands
+# inside an ssh login aren't marked.)
+if [ -z "$SSH_COMMAND" ]; then
+    type_line "echo 'keep  me' >$OUT/kept"
+    wait_for "$OUT/kept" 10 || fail "the command to save did not run"
+    sleep 0.5
+    # An empty line isn't a command.
+    key Return
+    sleep 0.5
+    key ctrl+shift+p
+    type_text "save last"
+    key Return
+    sleep 0.7
+    type_text "Kept"
+    key Return
+    sleep 0.7
+    refocus
+    python3 - "$WORK/config/el-terminal/settings.json" "echo 'keep  me' >$OUT/kept" <<'PY' || fail "the command wasn't saved as typed"
+import json, sys
+saved = json.load(open(sys.argv[1]))["saved_commands"]
+print(saved)
+sys.exit({"name": "Kept", "command": sys.argv[2]} not in saved or len(saved) != 2)
+PY
+    pass "Save Last Command keeps the command as typed"
+fi
+
+# 3e. The shell loaded the hook that reports command results.
 [ -n "$(find "$WORK/cache/el-terminal/shell" -type f 2>/dev/null)" ] || fail "no shell hook was written"
 pass "the shell reports command results"
 

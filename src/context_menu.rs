@@ -14,6 +14,7 @@ pub fn attach_context_menu(
     menu.append(Some("Copy Mode"), Some("win.copy-mode"));
     menu.append(Some("Find…"), Some("win.find"));
     menu.append(Some("Copy Command Output"), Some("win.copy-output-here"));
+    menu.append(Some("Save Command…"), Some("win.save-command-here"));
     menu.append(Some("Explain with Ask"), Some("win.explain-here"));
 
     let tab_section = gio::Menu::new();

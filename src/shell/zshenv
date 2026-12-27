@@ -1,7 +1,8 @@
 # Loaded by El-Terminal in the shells it starts: ZDOTDIR points here just long
 # enough to run this. It puts your own setup back first, then reports when a
-# command starts and how it ended, so the line under a command can show its
-# time and result. Turn it off in Settings → Terminal → Command time and result.
+# command starts, which one, and how it ended, so the line under a command can
+# show its time and result, and Save Command knows what you typed. Turn it off
+# in Settings → Terminal → Command time and result.
 if [[ -n ${EL_TERMINAL_ZDOTDIR+x} ]]; then
     export ZDOTDIR=$EL_TERMINAL_ZDOTDIR
     unset EL_TERMINAL_ZDOTDIR
@@ -13,7 +14,12 @@ fi
 if [[ -o interactive ]]; then
     __el_terminal_start() {
         typeset -g __el_ran=1
-        builtin printf '\e]133;C;aid=el-terminal\a'
+        # Commands with line breaks are left out, and so are very long ones.
+        if [[ -n $1 && ${#1} -le 1000 && $1 != *[[:cntrl:]]* ]]; then
+            builtin printf '\e]133;C;cmd=%s;aid=el-terminal\a' "$1"
+        else
+            builtin printf '\e]133;C;aid=el-terminal\a'
+        fi
     }
     __el_terminal_done() {
         local el_status=$?

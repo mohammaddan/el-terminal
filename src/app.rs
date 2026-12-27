@@ -1317,6 +1317,16 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
         state.window.add_action(&action);
     }
 
+    for (name, clicked) in [("save-command", false), ("save-command-here", true)] {
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(clone!(
+            #[strong]
+            state,
+            move |_, _| save_command(&state, clicked)
+        ));
+        state.window.add_action(&action);
+    }
+
     let palette_action = gio::SimpleAction::new("palette", None);
     palette_action.connect_activate(clone!(
         #[strong]
@@ -1385,6 +1395,50 @@ fn copy_output(state: &AppState, which: Which) {
         Some((_, output)) if !output.is_empty() => terminal_tab::copy_to_clipboard(&term, &output),
         _ => term.error_bell(),
     }
+}
+
+/// Save the selected line, or else a command from this pane, under a name.
+fn save_command(state: &Rc<AppState>, clicked: bool) {
+    let Some(term) = active_terminal(state) else {
+        return;
+    };
+    let selected = term
+        .has_selection()
+        .then(|| term.text_selected(vte4::Format::Text))
+        .flatten()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty() && !text.contains('\n'));
+    let Some(command) = selected.or_else(|| prompt_marks::typed_command(&term, clicked)) else {
+        term.error_bell();
+        return;
+    };
+    let known = state
+        .settings
+        .borrow()
+        .saved_commands
+        .iter()
+        .find(|saved| saved.command == command && saved.name != command)
+        .map(|saved| saved.name.clone())
+        .unwrap_or_default();
+    crate::snippets::ask_to_save(
+        &term,
+        &command,
+        &known,
+        clone!(
+            #[strong]
+            state,
+            move |saved| {
+                let saved = state.settings.borrow_mut().save_command(saved);
+                if let Err(err) = saved {
+                    eprintln!("failed to save settings: {err}");
+                    if let Some(term) = active_terminal(&state) {
+                        term.error_bell();
+                    }
+                }
+                show_profiles(&state);
+            }
+        ),
+    );
 }
 
 fn explain(state: &Rc<AppState>, which: Which) {
@@ -1611,6 +1665,9 @@ fn apply_shortcuts(state: &AppState) {
 }
 
 fn open_settings(state: &Rc<AppState>) {
+    // Saving the dialog writes the whole list.
+    state.settings.borrow_mut().reload_saved_commands();
+    show_profiles(state);
     let current = state.settings.borrow().clone();
     settings_ui::open_settings_dialog(
         &state.window,
