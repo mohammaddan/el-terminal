@@ -3,7 +3,7 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
-## Unreleased
+## 1.22.0 - 2026-12-28
 
 ### Added
 - `el-terminal --shortcuts` prints your current keyboard shortcuts in any terminal, with the El-Terminal logo beside them when there is room.
