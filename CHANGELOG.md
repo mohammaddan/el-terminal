@@ -3,7 +3,7 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
-## Unreleased
+## 1.23.1 - 2026-12-29
 
 ### Changed
 - The right-click and title bar menus are much shorter, so they fit small screens: tighter rows, a divider between groups, and submenus for **Tab** and **Focus Pane**.
