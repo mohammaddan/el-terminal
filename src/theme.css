@@ -189,13 +189,28 @@ popover.menu contents {
   border-radius: 10px;
 }
 
+popover.menu contents {
+  padding: 4px;
+}
+
+/* Compact, so the menus fit small screens. */
 popover.menu modelbutton {
-  padding: 6px 12px;
+  min-height: 20px;
+  padding: 3px 10px;
   border-radius: 6px;
 }
 
-popover.menu modelbutton:hover {
+popover.menu separator {
+  min-height: 1px;
+  margin: 4px 6px;
+  background-color: alpha(@fg_primary, 0.18);
+}
+
+popover.menu modelbutton:hover,
+popover.menu modelbutton:selected,
+popover.menu modelbutton:checked {
   background-color: alpha(@accent_green, 0.15);
+  color: @fg_primary;
 }
 
 /* Settings window: sidebar of pages, rows grouped in cards */

@@ -11,7 +11,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Compositor backdrop blur when available (`ext-background-effect-v1`, or KWin blur)
 - Drag the window by grabbing empty space on the top bar
 - Pill-shaped tabs with accent status dots
-- Double-click a tab (or menu → Rename Tab…) to name it; the name is kept with the session. Clear the name to go back to the terminal's title
+- Double-click a tab (or menu → Tab → Rename Tab…) to name it; the name is kept with the session. Clear the name to go back to the terminal's title
 
 **Terminal**
 - Multi-tab sessions (each pane has its own PTY / `$SHELL`)
@@ -29,7 +29,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Find in all tabs (`Ctrl+Shift+H`): one search over the scrollback of every pane in the window; pick a line to go to its tab and pane, with the scrollback search on that match
 - Copy mode (`Ctrl+Shift+X`): move a cursor through the scrollback with the keyboard (`h` `j` `k` `l` or arrows, `w` `b` `e`, `0` `^` `$`, `gg` `G`, `H` `M` `L`, `Ctrl+U`/`D` half a page, `Ctrl+B`/`F` or PgUp/PgDn a page), select with `v` (or whole lines with `V`), and copy with `y` or Enter. With nothing selected, `y` copies the cursor's line. `Esc` or `q` leaves
 - Saved Commands panel (title bar **Saved** or `Ctrl+Shift+S`, hidden until you open it): filter the list and **Run**, **Insert** (put at the prompt), edit or delete a command, with **Undo** after a delete; **+** adds one. **Run** replaces anything half typed at the prompt; in a full-screen program such as vim or tmux it only inserts. It shares its place with the Ask panel, so opening one closes the other
-- Right-click context menu: Copy, Paste, Select All, Find, Copy Command Output, Save Command, Explain with Ask (all for the command you right-clicked), New Tab, Reopen Closed Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Maximize Pane, Close Pane, Focus Left/Right/Up/Down
+- Right-click context menu, in groups: Copy, Paste, Select All, Copy Mode, Find; Copy Command Output, Save Command, Explain with Ask (for the command you right-clicked); Split Right/Down, Maximize Pane, Broadcast Input, Close Pane, Focus Pane; New Tab, Tab (previous, next, rename, reopen, close)
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
 - Paste protection: pasting several lines, `sudo`, or hidden characters shows the text first and asks, whether you paste with the keyboard, the middle mouse button or by dropping text. Full-screen programs such as vim are left alone. **Settings → Terminal → Ask before risky pastes** turns it off

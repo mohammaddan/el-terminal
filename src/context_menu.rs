@@ -1,5 +1,38 @@
 use gtk4::prelude::*;
-use gtk4::{gio, PopoverMenu, PositionType};
+use gtk4::{gio, PopoverMenu, PopoverMenuFlags, PositionType};
+
+/// Menu entries by title and window action. As a section of a menu they get a
+/// divider above.
+pub fn group(entries: &[(&str, &str)]) -> gio::Menu {
+    let menu = gio::Menu::new();
+    for (title, action) in entries {
+        menu.append(Some(title), Some(&format!("win.{action}")));
+    }
+    menu
+}
+
+/// The Tab submenu of both menus.
+pub fn tab_menu() -> gio::Menu {
+    group(&[
+        ("Previous Tab", "prev-tab"),
+        ("Next Tab", "next-tab"),
+        ("Rename Tab…", "rename-tab"),
+        ("Reopen Closed Tab", "reopen-tab"),
+        ("Close Tab", "close-tab"),
+    ])
+}
+
+/// A popover for `menu`; submenus open beside it.
+pub fn popover(menu: &gio::Menu) -> PopoverMenu {
+    let popover = PopoverMenu::from_model_full(menu, PopoverMenuFlags::NESTED);
+    popover.set_has_arrow(false);
+    popover.add_css_class("menu");
+    popover
+}
+
+/// Room for a menu's shadow and a gap to the edge; without it GTK makes the
+/// menu a little shorter and adds a scrollbar.
+const EDGE: i32 = 12;
 
 /// Which way a menu opens for a click at `y` in a window, and how far above the
 /// click it starts. GTK would rather shrink a menu that doesn't fit, down to
@@ -24,45 +57,49 @@ pub fn attach_context_menu(
     on_open: impl Fn(f64, f64) + 'static,
 ) {
     let menu = gio::Menu::new();
-    menu.append(Some("Copy"), Some("win.copy"));
-    menu.append(Some("Paste"), Some("win.paste"));
-    menu.append(Some("Select All"), Some("win.select-all"));
-    menu.append(Some("Copy Mode"), Some("win.copy-mode"));
-    menu.append(Some("Find…"), Some("win.find"));
-    menu.append(Some("Copy Command Output"), Some("win.copy-output-here"));
-    menu.append(Some("Save Command…"), Some("win.save-command-here"));
-    menu.append(Some("Explain with Ask"), Some("win.explain-here"));
+    menu.append_section(
+        None,
+        &group(&[
+            ("Copy", "copy"),
+            ("Paste", "paste"),
+            ("Select All", "select-all"),
+            ("Copy Mode", "copy-mode"),
+            ("Find…", "find"),
+        ]),
+    );
+    menu.append_section(
+        None,
+        &group(&[
+            ("Copy Command Output", "copy-output-here"),
+            ("Save Command…", "save-command-here"),
+            ("Explain with Ask", "explain-here"),
+        ]),
+    );
+    let panes = group(&[
+        ("Split Right", "split-right"),
+        ("Split Down", "split-down"),
+        ("Maximize Pane (on/off)", "maximize-pane"),
+        ("Broadcast Input to Panes", "broadcast"),
+        ("Close Pane", "close-pane"),
+    ]);
+    panes.append_submenu(
+        Some("Focus Pane"),
+        &group(&[
+            ("Left", "focus-pane-left"),
+            ("Right", "focus-pane-right"),
+            ("Up", "focus-pane-up"),
+            ("Down", "focus-pane-down"),
+        ]),
+    );
+    menu.append_section(None, &panes);
+    let tabs = group(&[("New Tab", "new-tab")]);
+    tabs.append_submenu(Some("Tab"), &tab_menu());
+    menu.append_section(None, &tabs);
 
-    let tab_section = gio::Menu::new();
-    tab_section.append(Some("New Tab"), Some("win.new-tab"));
-    tab_section.append(Some("Previous Tab"), Some("win.prev-tab"));
-    tab_section.append(Some("Next Tab"), Some("win.next-tab"));
-    tab_section.append(Some("Rename Tab…"), Some("win.rename-tab"));
-    tab_section.append(Some("Reopen Closed Tab"), Some("win.reopen-tab"));
-    tab_section.append(Some("Broadcast Input to Panes"), Some("win.broadcast"));
-    tab_section.append(Some("Close Tab"), Some("win.close-tab"));
-    menu.append_section(None, &tab_section);
-
-    let split_section = gio::Menu::new();
-    split_section.append(Some("Split Right"), Some("win.split-right"));
-    split_section.append(Some("Split Down"), Some("win.split-down"));
-    split_section.append(Some("Maximize Pane (on/off)"), Some("win.maximize-pane"));
-    split_section.append(Some("Close Pane"), Some("win.close-pane"));
-    menu.append_section(None, &split_section);
-
-    let pane_section = gio::Menu::new();
-    pane_section.append(Some("Focus Left"), Some("win.focus-pane-left"));
-    pane_section.append(Some("Focus Right"), Some("win.focus-pane-right"));
-    pane_section.append(Some("Focus Up"), Some("win.focus-pane-up"));
-    pane_section.append(Some("Focus Down"), Some("win.focus-pane-down"));
-    menu.append_section(None, &pane_section);
-
-    let popover = PopoverMenu::from_model(Some(&menu));
+    let popover = popover(&menu);
     popover.set_parent(terminal);
-    popover.set_has_arrow(false);
     // Beside the pointer, not under it.
     popover.set_halign(gtk4::Align::Start);
-    popover.add_css_class("menu");
 
     let gesture = gtk4::GestureClick::new();
     gesture.set_button(3);
@@ -82,7 +119,7 @@ pub fn attach_context_menu(
                 let (_, menu_height, _, _) = popover_c
                     .first_child()?
                     .measure(gtk4::Orientation::Vertical, -1);
-                Some(place(click.y() as i32, menu_height, root.height()))
+                Some(place(click.y() as i32, menu_height + EDGE, root.height()))
             })
             .unwrap_or((PositionType::Bottom, 0));
         popover_c.set_position(position);

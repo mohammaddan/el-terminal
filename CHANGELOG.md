@@ -5,6 +5,9 @@ notes on its [release page](https://github.com/mohammaddan/el-terminal/releases)
 
 ## Unreleased
 
+### Changed
+- The right-click and title bar menus are much shorter, so they fit small screens: tighter rows, a divider between groups, and submenus for **Tab** and **Focus Pane**.
+
 ### Fixed
 - The right-click menu shrank, or didn't show at all, when you clicked near the bottom of the window. It now moves up to fit.
 

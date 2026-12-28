@@ -154,8 +154,8 @@ struct AppState {
     maximized_btn: gtk4::Button,
     /// Newest last.
     closed_tabs: RefCell<Vec<ClosedTab>>,
-    /// The menu's Open Profile entry, filled from settings.
-    profiles_menu: gio::Menu,
+    /// The menu's first group, with the profiles from settings.
+    tabs_menu: gio::Menu,
     /// The window already waited for full-screen programs' panes on closing.
     left_alt_screens: Cell<bool>,
     search_bar: RefCell<Option<Rc<SearchBar>>>,
@@ -349,7 +349,7 @@ pub fn build_ui(app: &Application) {
         broadcast_btn: broadcast_btn.clone(),
         maximized_btn,
         closed_tabs: RefCell::new(Vec::new()),
-        profiles_menu: gio::Menu::new(),
+        tabs_menu: gio::Menu::new(),
         left_alt_screens: Cell::new(false),
         search_bar: RefCell::new(None),
         palette: RefCell::new(None),
@@ -1119,32 +1119,32 @@ fn install_window_controls(
 
 fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     let menu = gio::Menu::new();
-    menu.append(Some("New Tab"), Some("win.new-tab"));
-    // Empty (and not shown) until there are profiles.
-    menu.append_section(None, &state.profiles_menu);
-    menu.append(Some("Reopen Closed Tab"), Some("win.reopen-tab"));
-    menu.append(Some("Previous Tab"), Some("win.prev-tab"));
-    menu.append(Some("Next Tab"), Some("win.next-tab"));
-    menu.append(Some("Close Tab"), Some("win.close-tab"));
-    menu.append(Some("Rename Tab…"), Some("win.rename-tab"));
-    menu.append(Some("Broadcast Input to Panes"), Some("win.broadcast"));
-    menu.append(Some("Split Right"), Some("win.split-right"));
-    menu.append(Some("Split Down"), Some("win.split-down"));
-    menu.append(Some("Maximize Pane (on/off)"), Some("win.maximize-pane"));
-    menu.append(Some("Find…"), Some("win.find"));
-    menu.append(Some("Find in All Tabs…"), Some("win.find-all"));
-    menu.append(Some("Saved Commands"), Some("win.saved-commands"));
-    menu.append(Some("Ask…"), Some("win.ask"));
-    menu.append(Some("Explain Last Command"), Some("win.explain"));
-    menu.append(Some("Command Palette…"), Some("win.palette"));
-    menu.append(Some("Settings…"), Some("win.settings"));
-    menu.append(Some("Report a Bug…"), Some("win.report-bug"));
-    menu.append(Some("Quit"), Some("win.quit"));
+    menu.append_section(None, &state.tabs_menu);
+    for entries in [
+        &[
+            ("Split Right", "split-right"),
+            ("Split Down", "split-down"),
+            ("Maximize Pane (on/off)", "maximize-pane"),
+            ("Broadcast Input to Panes", "broadcast"),
+        ][..],
+        &[("Find…", "find"), ("Find in All Tabs…", "find-all")],
+        &[
+            ("Saved Commands", "saved-commands"),
+            ("Ask…", "ask"),
+            ("Explain Last Command", "explain"),
+        ],
+        &[
+            ("Command Palette…", "palette"),
+            ("Settings…", "settings"),
+            ("Report a Bug…", "report-bug"),
+        ],
+        &[("Quit", "quit")],
+    ] {
+        menu.append_section(None, &context_menu::group(entries));
+    }
 
-    let popover = gtk4::PopoverMenu::from_model(Some(&menu));
+    let popover = context_menu::popover(&menu);
     popover.set_parent(menu_btn);
-    popover.set_has_arrow(false);
-    popover.add_css_class("menu");
 
     // GTK leaves the focus on the title bar's buttons when the menu closes.
     // Give it back to the terminal, unless the chosen action took it.
@@ -1967,7 +1967,10 @@ fn show_profiles(state: &AppState) {
     }
     let saved = state.settings.borrow().saved_commands.clone();
     state.saved_panel.show(&saved);
-    state.profiles_menu.remove_all();
+    let menu = &state.tabs_menu;
+    menu.remove_all();
+    menu.append(Some("New Tab"), Some("win.new-tab"));
+    menu.append_submenu(Some("Tab"), &context_menu::tab_menu());
     if profiles.is_empty() {
         return;
     }
@@ -1984,9 +1987,7 @@ fn show_profiles(state: &AppState) {
         }
         list.append_item(&item);
     }
-    state
-        .profiles_menu
-        .append_submenu(Some("Open Profile"), &list);
+    menu.append_submenu(Some("Open Profile"), &list);
 }
 
 /// Open a launch profile: a tab with its name and panes, each in its folder
