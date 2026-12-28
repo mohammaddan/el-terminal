@@ -3,7 +3,7 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
-## Unreleased
+## 1.23.0 - 2026-12-28
 
 ### Added
 - **Saved Commands panel**: click **Saved** in the title bar or press `Ctrl+Shift+S` to filter, run, insert, edit or delete your saved commands. Deleting offers **Undo**. It is hidden until you open it, like the Ask panel.
