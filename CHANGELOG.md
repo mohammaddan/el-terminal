@@ -3,6 +3,11 @@
 What changed for people using El-Terminal. Each version's section becomes the
 notes on its [release page](https://github.com/mohammaddan/el-terminal/releases).
 
+## Unreleased
+
+### Fixed
+- The right-click menu shrank, or didn't show at all, when you clicked near the bottom of the window. It now moves up to fit.
+
 ## 1.23.0 - 2026-12-28
 
 ### Added
