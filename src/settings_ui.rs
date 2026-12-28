@@ -941,7 +941,7 @@ impl SavedCommandsPage {
             }
         ));
         let content = vec![
-            hint("Pick a saved command in the command palette to put it at the prompt; it never runs by itself. Write {host} for a blank to fill in, or {port=22} to start with a value. Put spaces inside other braces, as in awk '{ print }'."),
+            hint("Pick a saved command in the command palette to put it at the prompt, or run it from the Saved Commands panel (Ctrl+Shift+S). Write {host} for a blank to fill in, or {port=22} to start with a value. Put spaces inside other braces, as in awk '{ print }'."),
             page.list.clone().upcast(),
             add.upcast(),
         ];

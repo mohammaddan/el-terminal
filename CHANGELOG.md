@@ -6,9 +6,11 @@ notes on its [release page](https://github.com/mohammaddan/el-terminal/releases)
 ## Unreleased
 
 ### Added
+- **Saved Commands panel**: click **Saved** in the title bar or press `Ctrl+Shift+S` to filter, run, insert, edit or delete your saved commands. Deleting offers **Undo**. It is hidden until you open it, like the Ask panel.
 - **Save Command…** in the right-click menu saves the command you clicked under a name, ready to pick in the command palette. The palette's **Save Last Command** does the same for the newest one. In shells other than bash, zsh and fish, or with **Command time and result** off, the form may include part of the prompt to edit out.
 
 ### Fixed
+- Filling in a saved command's blank with a longer value could close the form, and the rest of what you typed went to the shell.
 - After running several lines at once, commands typed at a prompt ending in `> ` could go unmarked: no line between them, and no jumping to them.
 
 ## 1.22.0 - 2026-12-28

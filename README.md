@@ -23,11 +23,12 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 - Broadcast input (`Ctrl+Shift+B`): what you type or paste in one pane goes to every pane in the tab, e.g. to run the same commands on several servers. The panes get an amber frame, and a **Broadcasting** button in the title bar turns it off
 - Quick select (`Ctrl+Shift+Space`): letter labels over the URLs, file paths, git hashes and IP addresses on screen; type one to copy it, or type it in capitals to paste it at the prompt
 - Command palette (`Ctrl+Shift+P`): search every action by name and see its shortcut
-- Saved commands (**Settings → Saved Commands**): give a command a name and pick it in the command palette. To save one you ran, right-click it and choose **Save Command…**, or use **Save Last Command** in the command palette; selected text on one line is saved instead if there is any. `{host}` is a blank to fill in and `{port=22}` one that starts with a value. The result is put at the prompt and never runs by itself; the shell's own braces (`${VAR}`, `{a,b}`, `{1..3}`) are left alone
+- Saved commands (**Settings → Saved Commands**): give a command a name and pick it in the command palette. To save one you ran, right-click it and choose **Save Command…**, or use **Save Last Command** in the command palette; selected text on one line is saved instead if there is any. `{host}` is a blank to fill in and `{port=22}` one that starts with a value. The palette puts the result at the prompt without running it; the shell's own braces (`${VAR}`, `{a,b}`, `{1..3}`) are left alone
 - Idle panes don't wake the CPU: nothing polls while the shell sits at a prompt
 - Scrollback search (`Ctrl+Shift+F`): live, case-sensitive or not, plain text or regex; floats over the terminal so it never resizes it
 - Find in all tabs (`Ctrl+Shift+H`): one search over the scrollback of every pane in the window; pick a line to go to its tab and pane, with the scrollback search on that match
 - Copy mode (`Ctrl+Shift+X`): move a cursor through the scrollback with the keyboard (`h` `j` `k` `l` or arrows, `w` `b` `e`, `0` `^` `$`, `gg` `G`, `H` `M` `L`, `Ctrl+U`/`D` half a page, `Ctrl+B`/`F` or PgUp/PgDn a page), select with `v` (or whole lines with `V`), and copy with `y` or Enter. With nothing selected, `y` copies the cursor's line. `Esc` or `q` leaves
+- Saved Commands panel (title bar **Saved** or `Ctrl+Shift+S`, hidden until you open it): filter the list and **Run**, **Insert** (put at the prompt), edit or delete a command, with **Undo** after a delete; **+** adds one. **Run** replaces anything half typed at the prompt; in a full-screen program such as vim or tmux it only inserts. It shares its place with the Ask panel, so opening one closes the other
 - Right-click context menu: Copy, Paste, Select All, Find, Copy Command Output, Save Command, Explain with Ask (all for the command you right-clicked), New Tab, Reopen Closed Tab, Rename Tab, Broadcast Input, Previous/Next Tab, Split Right/Down, Maximize Pane, Close Pane, Focus Left/Right/Up/Down
 - Per-pane zoom with `Ctrl+=` / `Ctrl+-` / `Ctrl+0` or Ctrl+scroll (the font size setting stays the base size)
 - Drop files or folders on a pane to paste their paths, quoted for the shell
@@ -90,6 +91,7 @@ Lightweight borderless terminal emulator for Linux (GTK4 + VTE), with optional O
 | `Ctrl+Shift+,` | Settings |
 | `Ctrl+Shift+/` | Toggle Ask panel |
 | `Ctrl+Shift+P` | Command palette |
+| `Ctrl+Shift+S` | Toggle the Saved Commands panel |
 | `Ctrl+Shift+Space` | Quick select: label the URLs, paths, git hashes and IP addresses on screen; type a label to copy it (in capitals to paste it) |
 | `Ctrl+Shift+B` | Broadcast input to every pane in the tab (on/off) |
 | `Ctrl+Shift+E` | Explain the selected text, or the last command and its output, with Ask |
@@ -220,7 +222,7 @@ as a direct argv list (safe for spaces, Unicode, and shell-special characters).
 
 ### UI smoke test
 
-`tests/ui-smoke.sh` drives a real window in a throwaway home folder and checks the results through files the shells write: a crash report, a three-pane profile, typing, copy mode, pasting several lines, a saved command, Find in All Tabs and saving the session. CI runs it with bash, zsh and fish, inside an ssh login, and under both X11 (Xvfb) and Wayland (headless sway).
+`tests/ui-smoke.sh` drives a real window in a throwaway home folder and checks the results through files the shells write: a crash report, a three-pane profile, typing, copy mode, pasting several lines, saved commands and their panel, Find in All Tabs and saving the session. CI runs it with bash, zsh and fish, inside an ssh login, and under both X11 (Xvfb) and Wayland (headless sway).
 
 ```bash
 tests/ui-smoke.sh target/debug/el-terminal                          # bash on Xvfb
@@ -284,6 +286,7 @@ src/
   find_all.rs      # Find in all tabs
   copy_mode.rs     # keyboard copy mode
   alt_screen.rs    # tells when a full-screen program is showing
+  saved_panel.rs   # Saved Commands side panel
   session.rs       # session restore (layout, pane output, Ask conversation)
   paste.rs         # pasting, and the question before a risky one
   snippets.rs      # saved commands and their blanks

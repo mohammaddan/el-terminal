@@ -11,6 +11,7 @@ use crate::profiles;
 use crate::prompt_marks;
 use crate::pty_bridge::FinishedCommand;
 use crate::quick_select;
+use crate::saved_panel::{Request, SavedPanel};
 use crate::search_bar::{self, SearchBar};
 use crate::session::{self, Node, Session, SplitDirection, TabLayout};
 use crate::settings::AppSettings;
@@ -146,6 +147,7 @@ struct AppState {
     chrome: ChromeBackground,
     style_provider: CssProvider,
     ask_panel: RefCell<Option<Rc<AskPanel>>>,
+    saved_panel: Rc<SavedPanel>,
     /// Shown in the title bar while the active tab broadcasts; click to stop.
     broadcast_btn: gtk4::Button,
     /// Shown in the title bar while the active tab has a maximized pane.
@@ -246,6 +248,7 @@ pub fn build_ui(app: &Application) {
     chrome_actions.append(&maximized_btn);
     chrome_actions.append(&broadcast_btn);
     chrome_actions.append(&new_tab_btn);
+    chrome_actions.append(&crate::saved_panel::build_button());
     chrome_actions.append(&ask_btn);
     chrome_actions.append(&menu_btn);
     chrome_actions.append(&status_dot);
@@ -282,6 +285,27 @@ pub fn build_ui(app: &Application) {
 
     let ask_panel = AskPanel::build();
     content_row.append(ask_panel.widget());
+    let saved_panel = SavedPanel::build();
+    content_row.append(saved_panel.widget());
+    // One side panel at a time, so the terminal keeps its room.
+    ask_panel.widget().connect_visible_notify(clone!(
+        #[weak]
+        saved_panel,
+        move |ask| {
+            if ask.get_visible() {
+                saved_panel.set_visible(false);
+            }
+        }
+    ));
+    saved_panel.widget().connect_visible_notify(clone!(
+        #[weak]
+        ask_panel,
+        move |saved| {
+            if saved.get_visible() {
+                ask_panel.set_visible(false);
+            }
+        }
+    ));
 
     root.append(&top_bar);
     root.append(&content_row);
@@ -321,6 +345,7 @@ pub fn build_ui(app: &Application) {
         chrome: chrome_bg,
         style_provider,
         ask_panel: RefCell::new(Some(ask_panel.clone())),
+        saved_panel,
         broadcast_btn: broadcast_btn.clone(),
         maximized_btn,
         closed_tabs: RefCell::new(Vec::new()),
@@ -404,6 +429,14 @@ pub fn build_ui(app: &Application) {
     install_shortcuts(&state);
     install_tab_drag(&state);
     show_profiles(&state);
+    {
+        let weak = Rc::downgrade(&state);
+        state.saved_panel.connect_request(move |request| {
+            if let Some(state) = weak.upgrade() {
+                on_saved_request(&state, request);
+            }
+        });
+    }
     listen_for_notification_clicks(&state);
 
     {
@@ -1100,6 +1133,7 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     menu.append(Some("Maximize Pane (on/off)"), Some("win.maximize-pane"));
     menu.append(Some("Find…"), Some("win.find"));
     menu.append(Some("Find in All Tabs…"), Some("win.find-all"));
+    menu.append(Some("Saved Commands"), Some("win.saved-commands"));
     menu.append(Some("Ask…"), Some("win.ask"));
     menu.append(Some("Explain Last Command"), Some("win.explain"));
     menu.append(Some("Command Palette…"), Some("win.palette"));
@@ -1202,7 +1236,8 @@ fn install_menu(menu_btn: &gtk4::Button, state: &Rc<AppState>) {
     state.window.add_action(&rename_action);
 
     type Run = fn(&Rc<AppState>);
-    let simple: [(&str, Run); 6] = [
+    let simple: [(&str, Run); 7] = [
+        ("saved-commands", toggle_saved_panel),
         ("find-all", toggle_find_all),
         ("copy-mode", |state| {
             if let Some(terminal) = active_terminal(state) {
@@ -1422,23 +1457,106 @@ fn save_command(state: &Rc<AppState>, clicked: bool) {
         .unwrap_or_default();
     crate::snippets::ask_to_save(
         &term,
+        "Save Command",
         &command,
         &known,
         clone!(
             #[strong]
             state,
             move |saved| {
-                let saved = state.settings.borrow_mut().save_command(saved);
-                if let Err(err) = saved {
-                    eprintln!("failed to save settings: {err}");
-                    if let Some(term) = active_terminal(&state) {
-                        term.error_bell();
-                    }
-                }
-                show_profiles(&state);
+                change_saved_commands(&state, |list| crate::snippets::add(list, saved));
             }
         ),
     );
+}
+
+/// Change the saved commands on disk and show the new list; `None` if they
+/// couldn't be saved.
+fn change_saved_commands<T>(
+    state: &AppState,
+    change: impl FnOnce(&mut Vec<crate::snippets::SavedCommand>) -> T,
+) -> Option<T> {
+    let result = state.settings.borrow_mut().change_saved_commands(change);
+    show_profiles(state);
+    match result {
+        Ok(value) => {
+            state.saved_panel.notify("");
+            Some(value)
+        }
+        Err(err) => {
+            eprintln!("failed to save settings: {err}");
+            state.saved_panel.notify(&format!("Couldn't save: {err}"));
+            if let Some(term) = active_terminal(state) {
+                term.error_bell();
+            }
+            None
+        }
+    }
+}
+
+fn toggle_saved_panel(state: &Rc<AppState>) {
+    let show = !state.saved_panel.is_visible();
+    if show {
+        // Another window may have changed them.
+        state.settings.borrow_mut().reload_saved_commands();
+        show_profiles(state);
+    }
+    state.saved_panel.set_visible(show);
+    if !show {
+        if let Some(term) = active_terminal(state) {
+            term.grab_focus();
+        }
+    }
+}
+
+/// A button in the Saved Commands panel was pressed.
+fn on_saved_request(state: &Rc<AppState>, request: Request) {
+    let Some(term) = active_terminal(state) else {
+        return;
+    };
+    match request {
+        Request::Close => toggle_saved_panel(state),
+        Request::Run(saved) => crate::snippets::run(&term, &saved),
+        Request::Insert(saved) => crate::snippets::insert(&term, &saved),
+        Request::Add => crate::snippets::ask_to_save(
+            &term,
+            "Add Command",
+            "",
+            "",
+            clone!(
+                #[strong]
+                state,
+                move |saved| {
+                    change_saved_commands(&state, |list| crate::snippets::add(list, saved));
+                }
+            ),
+        ),
+        Request::Edit(old) => crate::snippets::ask_to_save(
+            &term,
+            "Edit Command",
+            &old.command.clone(),
+            &old.name.clone(),
+            clone!(
+                #[strong]
+                state,
+                move |new| {
+                    change_saved_commands(&state, |list| crate::snippets::replace(list, &old, new));
+                }
+            ),
+        ),
+        Request::Delete(saved) => {
+            let index = change_saved_commands(state, |list| crate::snippets::remove(list, &saved))
+                .flatten();
+            if let Some(index) = index {
+                state.saved_panel.offer_undo(index, saved);
+            }
+            term.grab_focus();
+        }
+        Request::Restore(index, saved) => {
+            change_saved_commands(state, |list| list.insert(index.min(list.len()), saved));
+            term.grab_focus();
+        }
+    }
 }
 
 fn explain(state: &Rc<AppState>, which: Which) {
@@ -1669,13 +1787,16 @@ fn open_settings(state: &Rc<AppState>) {
     state.settings.borrow_mut().reload_saved_commands();
     show_profiles(state);
     let current = state.settings.borrow().clone();
+    let opened_with = current.saved_commands.clone();
     settings_ui::open_settings_dialog(
         &state.window,
         &current,
         clone!(
             #[strong]
             state,
-            move |preview| {
+            move |mut preview| {
+                // They may have changed in the panel since the dialog opened.
+                preview.saved_commands = state.settings.borrow().saved_commands.clone();
                 *state.settings.borrow_mut() = preview;
                 apply_settings_to_all(&state);
             }
@@ -1683,7 +1804,13 @@ fn open_settings(state: &Rc<AppState>) {
         clone!(
             #[strong]
             state,
-            move |new_settings| {
+            move |mut new_settings| {
+                // Not edited in the dialog: keep changes made meanwhile.
+                if new_settings.saved_commands == opened_with {
+                    let mut settings = state.settings.borrow_mut();
+                    settings.reload_saved_commands();
+                    new_settings.saved_commands = settings.saved_commands.clone();
+                }
                 if let Err(err) = new_settings.save() {
                     eprintln!("failed to save settings: {err}");
                 }
@@ -1816,7 +1943,8 @@ fn add_tab(state: &Rc<AppState>) {
     add_tab_with(state, None);
 }
 
-/// List the launch profiles in the command palette and the menu.
+/// List the launch profiles in the command palette and the menu, and the saved
+/// commands in the palette and their panel.
 fn show_profiles(state: &AppState) {
     let profiles: Vec<(String, String)> = {
         let settings = state.settings.borrow();
@@ -1837,6 +1965,8 @@ fn show_profiles(state: &AppState) {
             .collect();
         palette.set_saved_commands(&names);
     }
+    let saved = state.settings.borrow().saved_commands.clone();
+    state.saved_panel.show(&saved);
     state.profiles_menu.remove_all();
     if profiles.is_empty() {
         return;

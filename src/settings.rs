@@ -623,16 +623,20 @@ impl AppSettings {
         }
     }
 
-    /// Save a command, or rename it if it is saved already. Starts from the file
-    /// as it is now: another window may have changed it.
-    pub fn save_command(&mut self, saved: crate::snippets::SavedCommand) -> Result<(), String> {
+    /// Change the saved commands and write them. Starts from the file as it is
+    /// now: another window may have changed it.
+    pub fn change_saved_commands<T>(
+        &mut self,
+        change: impl FnOnce(&mut Vec<crate::snippets::SavedCommand>) -> T,
+    ) -> Result<T, String> {
         let readable = fs::read_to_string(Self::config_path())
             .is_ok_and(|raw| serde_json::from_str::<Self>(&raw).is_ok());
         let mut settings = if readable { Self::load() } else { self.clone() };
-        crate::snippets::add(&mut settings.saved_commands, saved);
+        let result = change(&mut settings.saved_commands);
+        crate::snippets::normalize(&mut settings.saved_commands);
         settings.save()?;
         self.saved_commands = settings.saved_commands;
-        Ok(())
+        Ok(result)
     }
 
     pub fn save(&self) -> Result<(), String> {

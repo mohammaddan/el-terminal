@@ -318,7 +318,40 @@ PY
     pass "Save Last Command keeps the command as typed"
 fi
 
-# 3e. The shell loaded the hook that reports command results.
+# 3e. The Saved Commands panel: Run replaces a half-typed line, and Delete.
+rm -f "$OUT/saved"
+# The cursor is in the middle: what is after it must not run either.
+type_text "echo half-typed >$OUT/half"
+key Home
+key ctrl+shift+s
+sleep 0.5
+type_text "fill me"
+key Tab
+key space
+sleep 0.7
+# Long enough to need a second preview line; the form must stay open.
+type_text "a-value-much-longer-than-the-default-one-which-wraps-the-preview"
+key Return
+type_text "five"
+key Return
+wait_for "$OUT/saved" 10 || fail "Run in the Saved Commands panel did nothing"
+sleep 0.3
+[ "$(cat "$OUT/saved")" = a-value-much-longer-than-the-default-one-which-wraps-the-preview-five ] || fail "the panel's Run gave '$(cat "$OUT/saved")'"
+[ -e "$OUT/half" ] && fail "the panel's Run also ran the half-typed line"
+refocus
+key ctrl+shift+s
+key ctrl+shift+s
+sleep 0.5
+type_text "fill me"
+for _ in 1 2 3 4; do key Tab; done
+key space
+sleep 0.5
+grep -q '"Fill Me"' "$WORK/config/el-terminal/settings.json" && fail "Delete kept the command"
+key ctrl+shift+s
+refocus
+pass "the Saved Commands panel runs and deletes commands"
+
+# 3f. The shell loaded the hook that reports command results.
 [ -n "$(find "$WORK/cache/el-terminal/shell" -type f 2>/dev/null)" ] || fail "no shell hook was written"
 pass "the shell reports command results"
 

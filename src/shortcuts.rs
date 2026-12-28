@@ -65,6 +65,11 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("select-all", "Select all", &["<Control><Shift>a"]),
     ("copy-output", "Copy last command's output", &[]),
     ("save-command", "Save last command", &[]),
+    (
+        "saved-commands",
+        "Saved commands panel",
+        &["<Control><Shift>s"],
+    ),
     ("quick-select", "Quick select", &["<Control><Shift>space"]),
     (
         "copy-mode",

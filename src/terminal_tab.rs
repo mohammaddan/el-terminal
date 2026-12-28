@@ -603,6 +603,28 @@ pub fn run_at_prompt(terminal: &Terminal, command: &str) {
     });
 }
 
+/// Run a line in a pane now, in place of anything half typed there. In a
+/// full-screen program (vim, tmux) it is only put in: what is typed there
+/// already can't be cleared, and Enter would run both.
+pub fn run_line(terminal: &Terminal, line: &str) {
+    terminal.grab_focus();
+    if on_alt_screen(terminal) {
+        terminal.paste_text(line);
+        return;
+    }
+    // Ctrl+E, Ctrl+U: Ctrl+U alone keeps what is after the cursor in bash.
+    feed_text(terminal, "\u{5}\u{15}");
+    terminal.paste_text(line);
+    // Enter once the line shows, so it is marked like a typed command.
+    let weak = terminal.downgrade();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+        if let Some(terminal) = weak.upgrade() {
+            crate::prompt_marks::record(&terminal);
+            feed_text(&terminal, "\r");
+        }
+    });
+}
+
 /// How many lines the pane's shell prompt takes (1 unless zsh shows more).
 pub fn prompt_lines(terminal: &Terminal) -> i64 {
     BRIDGES.with(|map| {

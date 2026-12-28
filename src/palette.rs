@@ -36,6 +36,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Select All", "select-all", ""),
     ("Copy Last Command's Output", "copy-output", ""),
     ("Save Last Command", "save-command", ""),
+    ("Saved Commands Panel", "saved-commands", ""),
     (
         "Quick Select (copy a URL, path or hash)",
         "quick-select",

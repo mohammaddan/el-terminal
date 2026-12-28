@@ -3,7 +3,9 @@
 
 use gtk4::glib::{self, clone};
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, Entry, Label, Orientation, Popover};
+use gtk4::{
+    Align, Box as GtkBox, Button, Entry, Label, Orientation, PolicyType, Popover, ScrolledWindow,
+};
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 use vte4::prelude::*;
@@ -40,6 +42,21 @@ pub fn add(commands: &mut Vec<SavedCommand>, saved: SavedCommand) {
             None => commands.push(saved),
         }
     }
+}
+
+/// Put `new` in the place of `old`, or at the end if `old` is gone.
+pub fn replace(commands: &mut Vec<SavedCommand>, old: &SavedCommand, new: SavedCommand) {
+    match commands.iter_mut().find(|c| *c == old) {
+        Some(place) => *place = new,
+        None => commands.push(new),
+    }
+}
+
+/// Take `saved` out of the list; returns where it was.
+pub fn remove(commands: &mut Vec<SavedCommand>, saved: &SavedCommand) -> Option<usize> {
+    let index = commands.iter().position(|c| c == saved)?;
+    commands.remove(index);
+    Some(index)
 }
 
 /// Without control characters, so nothing put at a prompt can run by itself.
@@ -147,10 +164,27 @@ fn fill(parts: &[Part], values: &[(String, String)], mark_empty: bool) -> String
 
 /// Put a saved command at the prompt, asking for its blanks first.
 pub fn insert(terminal: &Terminal, saved: &SavedCommand) {
+    use_command(terminal, saved, "Put at Prompt", |terminal, line| {
+        terminal.paste_text(line)
+    });
+}
+
+/// Run a saved command, asking for its blanks first.
+pub fn run(terminal: &Terminal, saved: &SavedCommand) {
+    use_command(terminal, saved, "Run", crate::terminal_tab::run_line);
+}
+
+/// Fill in the blanks of `saved` and hand the line to `finish_with`.
+fn use_command(
+    terminal: &Terminal,
+    saved: &SavedCommand,
+    button_label: &str,
+    finish_with: fn(&Terminal, &str),
+) {
     let parts = parse(&saved.command);
     let blanks = blanks(&parts);
     if blanks.is_empty() {
-        terminal.paste_text(&fill(&parts, &[], false));
+        finish_with(terminal, &fill(&parts, &[], false));
         terminal.grab_focus();
         return;
     }
@@ -177,13 +211,19 @@ pub fn insert(terminal: &Terminal, saved: &SavedCommand) {
         fields.push((name.clone(), entry));
     }
     let preview = Label::new(None);
-    preview.add_css_class("saved-command-preview");
     preview.set_xalign(0.0);
+    preview.set_yalign(0.0);
     preview.set_wrap(true);
     preview.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    preview.set_max_width_chars(48);
-    form.append(&preview);
-    let button = Button::with_label("Put at Prompt");
+    // Always the same size, scrolling if needed: a popover that grows while
+    // open closes, and the rest of the typing would go to the shell.
+    let preview_box = ScrolledWindow::new();
+    preview_box.add_css_class("saved-command-preview");
+    preview_box.set_policy(PolicyType::Never, PolicyType::Automatic);
+    preview_box.set_size_request(380, 64);
+    preview_box.set_child(Some(&preview));
+    form.append(&preview_box);
+    let button = Button::with_label(button_label);
     button.add_css_class("settings-btn");
     button.set_halign(Align::End);
     form.append(&button);
@@ -228,7 +268,7 @@ pub fn insert(terminal: &Terminal, saved: &SavedCommand) {
             }
             let text = fill(&parts, &values(), false);
             popover.popdown();
-            terminal.paste_text(&text);
+            finish_with(&terminal, &text);
         }
     ));
     for (_, entry) in fields.iter() {
@@ -252,17 +292,18 @@ pub fn insert(terminal: &Terminal, saved: &SavedCommand) {
     }
 }
 
-/// Ask for a name for `command`, let it be edited, and hand the result to
-/// `on_save`.
+/// Show a form titled `title` for a command and its name, and hand the result
+/// to `on_save`.
 pub fn ask_to_save(
     terminal: &Terminal,
+    title: &str,
     command: &str,
     known_name: &str,
     on_save: impl Fn(SavedCommand) + 'static,
 ) {
     let form = GtkBox::new(Orientation::Vertical, 8);
     form.add_css_class("saved-command");
-    let title = Label::new(Some("Save Command"));
+    let title = Label::new(Some(title));
     title.add_css_class("settings-row-title");
     title.set_xalign(0.0);
     form.append(&title);
@@ -287,8 +328,11 @@ pub fn ask_to_save(
     let hint = Label::new(None);
     hint.add_css_class("settings-row-description");
     hint.set_xalign(0.0);
-    hint.set_wrap(true);
-    hint.set_max_width_chars(56);
+    // One line whatever it says, so the popover keeps its size (see above).
+    hint.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    hint.set_width_chars(1);
+    hint.set_max_width_chars(1);
+    hint.set_hexpand(true);
     form.append(&hint);
     let button = Button::with_label("Save");
     button.add_css_class("settings-btn");
@@ -442,6 +486,22 @@ mod tests {
         add(&mut list, saved("", "ls"));
         add(&mut list, saved("Nothing", " "));
         assert_eq!(list, [saved("Watch", "tail -f x"), saved("ls", "ls")]);
+    }
+
+    #[test]
+    fn commands_are_replaced_and_removed_by_value() {
+        let saved = |name: &str| SavedCommand {
+            name: name.into(),
+            command: name.into(),
+        };
+        let mut list = vec![saved("a"), saved("b"), saved("c")];
+        replace(&mut list, &saved("b"), saved("B"));
+        assert_eq!(list, [saved("a"), saved("B"), saved("c")]);
+        assert_eq!(remove(&mut list, &saved("a")), Some(0));
+        assert_eq!(remove(&mut list, &saved("a")), None);
+        // Deleted in another window meanwhile: the edit isn't lost.
+        replace(&mut list, &saved("a"), saved("A"));
+        assert_eq!(list, [saved("B"), saved("c"), saved("A")]);
     }
 
     #[test]
